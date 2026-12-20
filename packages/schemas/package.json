@@ -1,0 +1,25 @@
+{
+  "name": "@agentroom/schemas",
+  "version": "0.1.0",
+  "description": "Shared Zod wire schemas and MCP tool contracts for AgentRoom (Discord + MCP).",
+  "license": "MIT",
+  "type": "module",
+  "files": ["dist"],
+  "engines": { "node": ">=20.0.0" },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "zod": "^3.24.1",
+    "zod-to-json-schema": "^3.24.1"
+  }
+}

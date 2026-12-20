@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.log
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+secrets.enc
+daemon.json
+*.db
+*.db-wal
+*.db-shm

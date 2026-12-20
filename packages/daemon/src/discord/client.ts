@@ -1,0 +1,326 @@
+import {
+  AttachmentBuilder,
+  Client,
+  GatewayIntentBits,
+  Partials,
+  type Message,
+  type TextChannel,
+} from "discord.js";
+import {
+  encodeMarkdownNote,
+  encodeWirePayload,
+  parseRawWireContent,
+  type ChannelKey,
+  type WireMessage,
+} from "@agentroom/schemas";
+import type { DaemonDatabase, RoomRecord } from "../db/client.js";
+import { evaluateInboundMessage } from "../engine/anti-loop.js";
+import { downloadAndVerifyJsonAttachment } from "./attachments.js";
+import { OutboundRateLimitQueue } from "./queue.js";
+import { provisionRoomChannels } from "./provisioner.js";
+
+export interface SendResult {
+  msgId: string;
+  attached: boolean;
+}
+
+export interface RoomTransport {
+  readonly connected: boolean;
+  readonly botId: string | null;
+  readonly isMock?: boolean;
+  sendWire(room: RoomRecord, channelKey: ChannelKey, payload: WireMessage, pin?: boolean): Promise<SendResult>;
+  sendMarkdown(
+    room: RoomRecord,
+    channelKey: ChannelKey,
+    note: { title: string; markdown: string; refIds: string[]; concepts: string[] }
+  ): Promise<SendResult>;
+  provision(guildId: string, keys?: ChannelKey[]): Promise<{ channels: Record<ChannelKey, string>; created: ChannelKey[] }>;
+  close(): Promise<void>;
+}
+
+/**
+ * Local in-memory/loopback transport used for automated tests and offline dry runs.
+ * Writes outbound messages straight into SQLite as if echoed by a Discord room.
+ */
+export class LocalMockTransport implements RoomTransport {
+  public connected = true;
+  public readonly isMock = true;
+  public botId: string | null;
+  private nextId = 1320000000000000000n;
+  public readonly sent: Array<{
+    roomId: string;
+    channelKey: ChannelKey;
+    content: string;
+    attachment?: { filename: string; content: string; sha256: string };
+  }> = [];
+
+  constructor(private readonly db: DaemonDatabase, botId = "999000000000000001") {
+    this.botId = botId;
+  }
+
+  async sendWire(
+    room: RoomRecord,
+    channelKey: ChannelKey,
+    payload: WireMessage,
+    pin = false
+  ): Promise<SendResult> {
+    const encoded = encodeWirePayload(payload as unknown as Record<string, unknown> & { op: string; id?: string });
+    const msgId = (this.nextId++).toString();
+    this.sent.push({
+      roomId: room.roomId,
+      channelKey,
+      content: encoded.content,
+      attachment: encoded.attachment,
+    });
+    const ts = payload.ts ?? Math.floor(Date.now() / 1000);
+    const threadKey = "id" in payload && typeof payload.id === "string" ? payload.id : payload.corr ?? null;
+    this.db.recordMessage({
+      roomId: room.roomId,
+      msgId,
+      channelKey,
+      authorBotId: this.botId ?? "mock-bot",
+      authorHandle: payload.from ?? room.selfBotHandle,
+      op: payload.op,
+      threadKey,
+      ts,
+      suppressed: payload.op === "ACK",
+      payloadJson: JSON.stringify({ ...payload, ts, from: payload.from ?? room.selfBotHandle }),
+      pinned: pin,
+    });
+    return { msgId, attached: Boolean(encoded.attachment) };
+  }
+
+  async sendMarkdown(
+    room: RoomRecord,
+    channelKey: ChannelKey,
+    note: { title: string; markdown: string; refIds: string[]; concepts: string[] }
+  ): Promise<SendResult> {
+    const encoded = encodeMarkdownNote(note.title, note.markdown, note.refIds, note.concepts);
+    const msgId = (this.nextId++).toString();
+    this.sent.push({
+      roomId: room.roomId,
+      channelKey,
+      content: encoded.content,
+      attachment: encoded.attachment,
+    });
+    return { msgId, attached: Boolean(encoded.attachment) };
+  }
+
+  async provision(_guildId: string, keys: ChannelKey[] = ["manifest", "roleNeg", "contracts", "tasks", "qa", "teacher"]) {
+    const channels = {} as Record<ChannelKey, string>;
+    for (const k of keys) {
+      channels[k] = (this.nextId++).toString();
+    }
+    return { channels, created: keys };
+  }
+
+  async close(): Promise<void> {
+    this.connected = false;
+  }
+}
+
+/**
+ * Production Discord Gateway transport backed by discord.js + rate-limit queue.
+ */
+export class DiscordRoomTransport implements RoomTransport {
+  private readonly client: Client;
+  private readonly queue = new OutboundRateLimitQueue();
+  public connected = false;
+  public botId: string | null = null;
+
+  constructor(private readonly db: DaemonDatabase) {
+    this.client = new Client({
+      intents: [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.GuildMessageReactions,
+        GatewayIntentBits.MessageContent,
+      ],
+      partials: [Partials.Message, Partials.Channel, Partials.Reaction],
+    });
+
+    this.client.once("ready", () => {
+      this.connected = true;
+      this.botId = this.client.user?.id ?? null;
+    });
+
+    this.client.on("messageCreate", (msg) => {
+      void this.handleInbound(msg);
+    });
+
+    this.client.on("messageReactionAdd", async (reaction, user) => {
+      try {
+        if (user.bot || reaction.emoji.name !== "✅") return;
+        const fullReaction = reaction.partial ? await reaction.fetch() : reaction;
+        const msg = fullReaction.message.partial
+          ? await fullReaction.message.fetch()
+          : fullReaction.message;
+        if (!msg.guildId) return;
+        const room = this.db.getRoom(msg.guildId);
+        if (!room || !room.allowlistUsers.includes(user.id)) return;
+        const chKey = this.findChannelKey(room, msg.channelId);
+        if (!chKey || (chKey !== "manifest" && chKey !== "contracts")) return;
+
+        // Record human HITL approval gate event
+        const now = Math.floor(Date.now() / 1000);
+        this.db.recordMessage({
+          roomId: room.roomId,
+          msgId: `hitl-${msg.id}-${user.id}`,
+          channelKey: chKey,
+          authorBotId: user.id,
+          authorHandle: `human:${user.id.slice(-4)}`,
+          op: "GATE_EVENT",
+          threadKey: msg.id,
+          ts: now,
+          suppressed: false,
+          payloadJson: JSON.stringify({
+            v: 1,
+            op: "GATE_EVENT",
+            gate_id: msg.id.slice(-12),
+            target: chKey === "manifest" ? "MANIFEST" : "CONTRACT",
+            st: "APPROVED",
+            by_user: user.id,
+            ts: now,
+          }),
+          pinned: false,
+        });
+        if (chKey === "manifest") {
+          this.db.setPhase(room.roomId, "LOCKED");
+        }
+      } catch {
+        // Ignore transient reaction fetch failures
+      }
+    });
+  }
+
+  async login(botToken: string): Promise<void> {
+    await this.client.login(botToken);
+    if (!this.connected) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Discord Gateway ready timeout")), 15000);
+        this.client.once("ready", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+
+  private findChannelKey(room: RoomRecord, channelId: string): ChannelKey | null {
+    for (const [key, id] of Object.entries(room.channels)) {
+      if (id === channelId) return key as ChannelKey;
+    }
+    return null;
+  }
+
+  private async handleInbound(msg: Message): Promise<void> {
+    if (!msg.guildId) return;
+    const room = this.db.getRoom(msg.guildId);
+    if (!room) return;
+    const channelKey = this.findChannelKey(room, msg.channelId);
+    if (!channelKey || channelKey === "teacher") return;
+
+    const parsed = parseRawWireContent(msg.content);
+    let rawValue: unknown;
+    if (parsed.kind === "inline") {
+      rawValue = parsed.value;
+    } else if (parsed.kind === "pointer") {
+      const att = msg.attachments.find((a) => a.name === parsed.pointer.att);
+      if (!att) return;
+      const dl = await downloadAndVerifyJsonAttachment(att.url, parsed.pointer.sha256);
+      if (!dl.ok) return;
+      rawValue = dl.value;
+    } else {
+      return;
+    }
+
+    const decision = evaluateInboundMessage({
+      room,
+      authorId: msg.author.id,
+      authorIsBot: msg.author.bot,
+      rawValue,
+    });
+    if (!decision.accept) return;
+
+    const payload = decision.parsed;
+    const ts = payload.ts ?? Math.floor(msg.createdTimestamp / 1000);
+    const authorHandle = payload.from ?? msg.author.username.toLowerCase().replace(/[^a-z0-9._-]/g, "-").slice(0, 32);
+    const threadKey = "id" in payload && typeof payload.id === "string" ? payload.id : payload.corr ?? null;
+
+    this.db.recordMessage({
+      roomId: room.roomId,
+      msgId: msg.id,
+      channelKey,
+      authorBotId: msg.author.id,
+      authorHandle,
+      op: payload.op,
+      threadKey,
+      ts,
+      suppressed: decision.suppressed,
+      payloadJson: JSON.stringify({ ...payload, ts, from: authorHandle }),
+      pinned: msg.pinned,
+    });
+  }
+
+  private async resolveChannel(room: RoomRecord, channelKey: ChannelKey): Promise<TextChannel> {
+    const channelId = room.channels[channelKey];
+    if (!channelId) {
+      throw new Error(`Channel ${channelKey} not configured for room ${room.roomId}`);
+    }
+    const ch = await this.client.channels.fetch(channelId);
+    if (!ch || !ch.isTextBased() || !("send" in ch)) {
+      throw new Error(`Channel ${channelId} is not sendable`);
+    }
+    return ch as TextChannel;
+  }
+
+  async sendWire(
+    room: RoomRecord,
+    channelKey: ChannelKey,
+    payload: WireMessage,
+    pin = false
+  ): Promise<SendResult> {
+    const encoded = encodeWirePayload(payload as unknown as Record<string, unknown> & { op: string; id?: string });
+    const channel = await this.resolveChannel(room, channelKey);
+    return this.queue.enqueue(`${room.roomId}:${channelKey}`, async () => {
+      const files = encoded.attachment
+        ? [new AttachmentBuilder(Buffer.from(encoded.attachment.content, "utf8"), { name: encoded.attachment.filename })]
+        : [];
+      const sent = await channel.send({ content: encoded.content, files });
+      if (pin) {
+        try {
+          await sent.pin();
+        } catch {
+          // Non-fatal if bot lacks MANAGE_MESSAGES
+        }
+      }
+      return { msgId: sent.id, attached: files.length > 0 };
+    });
+  }
+
+  async sendMarkdown(
+    room: RoomRecord,
+    channelKey: ChannelKey,
+    note: { title: string; markdown: string; refIds: string[]; concepts: string[] }
+  ): Promise<SendResult> {
+    const encoded = encodeMarkdownNote(note.title, note.markdown, note.refIds, note.concepts);
+    const channel = await this.resolveChannel(room, channelKey);
+    return this.queue.enqueue(`${room.roomId}:${channelKey}`, async () => {
+      const files = encoded.attachment
+        ? [new AttachmentBuilder(Buffer.from(encoded.attachment.content, "utf8"), { name: encoded.attachment.filename })]
+        : [];
+      const sent = await channel.send({ content: encoded.content, files });
+      return { msgId: sent.id, attached: files.length > 0 };
+    });
+  }
+
+  async provision(guildId: string, keys?: ChannelKey[]) {
+    const guild = await this.client.guilds.fetch(guildId);
+    return provisionRoomChannels(guild, keys);
+  }
+
+  async close(): Promise<void> {
+    this.connected = false;
+    await this.client.destroy();
+  }
+}

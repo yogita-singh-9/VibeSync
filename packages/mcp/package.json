@@ -1,0 +1,23 @@
+{
+  "name": "@agentroom/mcp",
+  "version": "0.1.0",
+  "description": "Thin stateless stdio MCP bridge (discord-agent-mcp) for AgentRoom.",
+  "license": "MIT",
+  "type": "module",
+  "files": ["dist"],
+  "engines": { "node": ">=20.0.0" },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "discord-agent-mcp": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@agentroom/schemas": "0.1.0",
+    "@modelcontextprotocol/sdk": "^1.4.0",
+    "zod": "^3.24.1"
+  }
+}

@@ -1,0 +1,31 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  font-size: 16px;
+}
+
+@layer base {
+  html {
+    font-size: 16px;
+    width: 100%;
+    min-height: 100%;
+  }
+
+  body,
+  #root {
+    width: 100%;
+    min-height: 100vh;
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background-color: rgb(2 6 23);
+    color: rgb(241 245 249);
+    line-height: 1.5;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+}

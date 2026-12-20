@@ -1,0 +1,23 @@
+{
+  "name": "@agentroom/cli",
+  "version": "0.1.0",
+  "description": "CLI and npx entrypoint for AgentRoom zero-cost multi-agent coding coordination (Discord + MCP).",
+  "license": "MIT",
+  "type": "module",
+  "files": ["dist"],
+  "engines": { "node": ">=20.0.0" },
+  "keywords": ["mcp", "discord", "multi-agent", "ai-coding", "local-first"],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "agentroom": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@agentroom/daemon": "0.1.0",
+    "@agentroom/schemas": "0.1.0"
+  }
+}
