@@ -31,6 +31,7 @@ import type { RoomTransport } from "../discord/client.js";
 import { buildOAuth2InviteUrl } from "../discord/oauth.js";
 import { runPreflightCheck } from "../discord/preflight.js";
 import { checkAndRecordOutboundTurn } from "../engine/anti-loop.js";
+import { syncAgentRuleFiles } from "../engine/agent-rules.js";
 import { verifyRemoteBranchSha } from "../engine/git-check.js";
 import { acquireLocks, checkLockConflicts } from "../engine/locks.js";
 import { computeTieBreakerHash, resolveRoleNegotiation } from "../engine/negotiation.js";
@@ -218,6 +219,13 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       channels,
       allowlistBots: body.allowlistBots,
       allowlistUsers: body.allowlistUsers,
+    });
+    syncAgentRuleFiles({
+      roomId: room.roomId,
+      roomName: room.name,
+      selfBotHandle: room.selfBotHandle,
+      selfRole: room.selfRole,
+      repoPath: room.repoPath,
     });
     hub.broadcast({ type: "ROOM_UPDATED", roomId: room.roomId });
     return { ok: true, room, created };
@@ -715,6 +723,13 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", parsed.error.issues[0]?.message ?? "Invalid input"));
     const room = requireRoom(parsed.data.room);
     if (!room) return reply.code(404).send(err("ROOM_NOT_FOUND", `Room ${parsed.data.room} not found`));
+    syncAgentRuleFiles({
+      roomId: room.roomId,
+      roomName: room.name,
+      selfBotHandle: room.selfBotHandle,
+      selfRole: room.selfRole,
+      repoPath: room.repoPath,
+    });
     return buildBootstrapSnapshot(db, room, parsed.data.include_open_bugs);
   });
 

@@ -9,6 +9,8 @@ export const AGENTROOM_DIR = process.env.AGENTROOM_HOME
 
 export const DAEMON_LOCKFILE = path.join(AGENTROOM_DIR, "daemon.json");
 export const DAEMON_DB_PATH = path.join(AGENTROOM_DIR, "agentroom.db");
+export const DAEMON_LOG_PATH = path.join(AGENTROOM_DIR, "daemon.log");
+export const DAEMON_TOKEN_PATH = path.join(AGENTROOM_DIR, ".gui_token");
 export const SECRETS_FALLBACK_PATH = path.join(AGENTROOM_DIR, "secrets.enc");
 export const KEY_FALLBACK_PATH = path.join(AGENTROOM_DIR, ".key");
 
@@ -65,4 +67,35 @@ export function removeRuntimeInfoIfOwned(pid: number): void {
 
 export function generateLoopbackToken(): string {
   return crypto.randomBytes(32).toString("hex");
+}
+
+/**
+ * Persists a stable 256-bit loopback token per AGENTROOM_HOME so open Chrome tabs
+ * and bookmarks keep working across daemon restarts while still blocking CSRF/other origins.
+ */
+export function getOrCreateLoopbackToken(): string {
+  ensureAgentroomDir();
+  try {
+    if (fs.existsSync(DAEMON_TOKEN_PATH)) {
+      const existing = fs.readFileSync(DAEMON_TOKEN_PATH, "utf8").trim();
+      if (/^[0-9a-f]{64}$/.test(existing)) {
+        return existing;
+      }
+    }
+  } catch {
+    // Fall through and regenerate
+  }
+  const token = generateLoopbackToken();
+  fs.writeFileSync(DAEMON_TOKEN_PATH, token, { mode: 0o600 });
+  return token;
+}
+
+export function appendDaemonLog(line: string): void {
+  try {
+    ensureAgentroomDir();
+    const stamp = new Date().toISOString();
+    fs.appendFileSync(DAEMON_LOG_PATH, `[${stamp}] ${line}\n`, "utf8");
+  } catch {
+    // Never crash daemon on logging error
+  }
 }

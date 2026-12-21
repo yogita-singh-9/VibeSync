@@ -13,6 +13,7 @@ import {
   apiFetch,
   captureTokenFromUrl,
   connectGuiWs,
+  normalizeDaemonToken,
   setStoredToken,
   type RoleTemplate,
   type RoomDashboard,
@@ -31,6 +32,8 @@ type Tab = "dashboard" | "rooms" | "qa" | "teacher" | "roles" | "setup";
 export function App() {
   const [token, setToken] = useState<string | null>(() => captureTokenFromUrl());
   const [tokenDraft, setTokenDraft] = useState("");
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState(false);
   const [tab, setTab] = useState<Tab>("dashboard");
   const [rooms, setRooms] = useState<RoomRecord[]>([]);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
@@ -70,10 +73,18 @@ export function App() {
 
   useEffect(() => {
     if (!token) return;
-    void loadGlobal().catch(() => {
-      setStoredToken(null);
-      setToken(null);
-    });
+    setConnecting(true);
+    setAuthError(null);
+    void loadGlobal()
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : "Failed to reach local daemon";
+        setAuthError(msg);
+        setStoredToken(null);
+        setToken(null);
+      })
+      .finally(() => {
+        setConnecting(false);
+      });
   }, [token, loadGlobal]);
 
   useEffect(() => {
@@ -95,9 +106,26 @@ export function App() {
   }, [token, activeRoomId, loadGlobal, loadSnapshot]);
 
   if (!token) {
+    const submitToken = () => {
+      const t = normalizeDaemonToken(tokenDraft);
+      if (!t) {
+        setAuthError("Please paste the daemon bearer token from daemon.json.");
+        return;
+      }
+      setAuthError(null);
+      setStoredToken(t);
+      setToken(t);
+    };
+
     return (
       <div className="min-h-screen w-full flex items-center justify-center bg-slate-950 p-6 lg:p-10">
-        <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900/90 p-8 shadow-2xl space-y-5">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitToken();
+          }}
+          className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900/90 p-8 shadow-2xl space-y-5"
+        >
           <div className="space-y-2">
             <h1 className="text-2xl font-semibold tracking-tight text-white">
               AgentRoom Local Control Plane
@@ -114,6 +142,11 @@ export function App() {
               .
             </p>
           </div>
+          {authError && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-950/50 px-4 py-3 text-sm text-rose-200">
+              {authError}
+            </div>
+          )}
           <div className="space-y-2">
             <label className="block text-sm font-medium text-slate-300">
               Daemon Bearer Token
@@ -127,17 +160,13 @@ export function App() {
             />
           </div>
           <button
-            onClick={() => {
-              const t = tokenDraft.trim();
-              if (!t) return;
-              setStoredToken(t);
-              setToken(t);
-            }}
-            className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-400/50 cursor-pointer"
+            type="submit"
+            disabled={connecting}
+            className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-400/50 disabled:opacity-50 cursor-pointer"
           >
-            Connect to Local Daemon
+            {connecting ? "Connecting..." : "Connect to Local Daemon"}
           </button>
-        </div>
+        </form>
       </div>
     );
   }

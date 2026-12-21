@@ -6,8 +6,10 @@ import {
   AGENTROOM_DIR,
   BOT_TOKEN_KEY,
   buildOAuth2InviteUrl,
+  DAEMON_LOG_PATH,
   getSecretStore,
   readRuntimeInfo,
+  removeRuntimeInfoIfOwned,
   runPreflightCheck,
   startDaemon,
   type InvitePreset,
@@ -112,20 +114,49 @@ async function main() {
         await startDaemon({ mock, port });
         return;
       }
+
+      // Check if a healthy daemon is already running for this AGENTROOM_HOME
+      const existing = readRuntimeInfo();
+      if (existing) {
+        const alive = await fetch(`http://${existing.host}:${existing.port}/health`).catch(() => null);
+        if (alive?.ok) {
+          console.log(`Daemon already running at http://${existing.host}:${existing.port} (pid ${existing.pid})`);
+          return;
+        }
+        // Clean up stale Windows lockfile before launching a new daemon
+        removeRuntimeInfoIfOwned(existing.pid);
+      }
+
       const daemonEntry = path.resolve(import.meta.dirname, "../../daemon/dist/index.js");
       const childArgs = [daemonEntry];
       if (mock) childArgs.push("--mock");
       if (port) childArgs.push("--port", String(port));
-      const child = spawn(process.execPath, childArgs, { detached: true, stdio: "ignore" });
+      const logFd = fs.openSync(DAEMON_LOG_PATH, "a");
+      const child = spawn(process.execPath, childArgs, {
+        detached: true,
+        stdio: ["ignore", logFd, logFd],
+        env: process.env,
+      });
       child.unref();
-      await new Promise((r) => setTimeout(r, 600));
-      const info = readRuntimeInfo();
-      if (info) {
-        console.log(`Daemon running at http://${info.host}:${info.port} (pid ${info.pid})`);
-      } else {
-        console.log("Spawned daemon. Run `agentroom status` to confirm.");
+      fs.closeSync(logFd);
+
+      // Poll up to 12s until the new daemon writes daemon.json and answers /health
+      const deadline = Date.now() + 12000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 250));
+        const info = readRuntimeInfo();
+        if (info && info.pid === child.pid) {
+          const ok = await fetch(`http://${info.host}:${info.port}/health`).catch(() => null);
+          if (ok?.ok) {
+            console.log(`Daemon running at http://${info.host}:${info.port} (pid ${info.pid})`);
+            return;
+          }
+        }
+        if (child.exitCode !== null) {
+          throw new Error(`Daemon exited early (code ${child.exitCode}). Check ${DAEMON_LOG_PATH}`);
+        }
       }
-      return;
+      throw new Error(`Timed out waiting for daemon startup. Check ${DAEMON_LOG_PATH}`);
     }
 
     case "stop": {
@@ -139,6 +170,12 @@ async function main() {
         console.log(`Sent SIGTERM to daemon pid ${info.pid}`);
       } catch (err) {
         console.log(`Could not stop pid ${info.pid}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      // On Windows, SIGTERM terminates immediately without running handlers, so remove lockfile explicitly
+      await new Promise((r) => setTimeout(r, 300));
+      const alive = await fetch(`http://${info.host}:${info.port}/health`).catch(() => null);
+      if (!alive?.ok) {
+        removeRuntimeInfoIfOwned(info.pid);
       }
       return;
     }
@@ -163,14 +200,22 @@ async function main() {
     case "gui": {
       const info = readRuntimeInfo();
       if (!info) {
-        throw new Error("Daemon is not running. Start it with: agentroom start");
+        throw new Error("Daemon is not running. Start it with: node packages/cli/dist/index.js start");
+      }
+      const health = await fetch(`http://${info.host}:${info.port}/health`).catch(() => null);
+      if (!health?.ok) {
+        removeRuntimeInfoIfOwned(info.pid);
+        throw new Error(`Daemon lockfile was stale (pid ${info.pid} unreachable). Run: node packages/cli/dist/index.js start`);
       }
       const url = `http://${info.host}:${info.port}/?token=${info.token}`;
       console.log(`AgentRoom GUI: ${url}`);
       if (!args.includes("--no-open")) {
         const opener =
           process.platform === "win32"
-            ? { cmd: "cmd", args: ["/c", "start", "", url] }
+            ? {
+                cmd: "powershell.exe",
+                args: ["-NoProfile", "-Command", `Start-Process '${url.replace(/'/g, "''")}'`],
+              }
             : process.platform === "darwin"
             ? { cmd: "open", args: [url] }
             : { cmd: "xdg-open", args: [url] };

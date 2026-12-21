@@ -136,29 +136,45 @@ export interface RoleTemplate {
 
 const TOKEN_STORAGE_KEY = "agentroom_daemon_token";
 
+export function normalizeDaemonToken(raw: string): string {
+  let t = raw.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    t = t.slice(1, -1).trim();
+  }
+  if (/^bearer\s+/i.test(t)) {
+    t = t.replace(/^bearer\s+/i, "").trim();
+  }
+  return t;
+}
+
 export function captureTokenFromUrl(): string | null {
   const params = new URLSearchParams(window.location.search);
   const fromUrl = params.get("token");
   if (fromUrl) {
-    sessionStorage.setItem(TOKEN_STORAGE_KEY, fromUrl);
+    const cleanToken = normalizeDaemonToken(fromUrl);
+    localStorage.setItem(TOKEN_STORAGE_KEY, cleanToken);
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, cleanToken);
     params.delete("token");
     const clean = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}${window.location.hash}`;
     window.history.replaceState({}, "", clean);
-    return fromUrl;
+    return cleanToken;
   }
-  return sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  return localStorage.getItem(TOKEN_STORAGE_KEY) ?? sessionStorage.getItem(TOKEN_STORAGE_KEY);
 }
 
 export function setStoredToken(token: string | null): void {
   if (token) {
-    sessionStorage.setItem(TOKEN_STORAGE_KEY, token.trim());
+    const cleanToken = normalizeDaemonToken(token);
+    localStorage.setItem(TOKEN_STORAGE_KEY, cleanToken);
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, cleanToken);
   } else {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
   }
 }
 
 export function getStoredToken(): string | null {
-  return sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  return localStorage.getItem(TOKEN_STORAGE_KEY) ?? sessionStorage.getItem(TOKEN_STORAGE_KEY);
 }
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {

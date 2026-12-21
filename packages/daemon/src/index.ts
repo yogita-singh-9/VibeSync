@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import {
-  generateLoopbackToken,
+  appendDaemonLog,
+  getOrCreateLoopbackToken,
   readRuntimeInfo,
   removeRuntimeInfoIfOwned,
   writeRuntimeInfo,
@@ -50,7 +51,9 @@ export async function startDaemon(opts?: { port?: number; mock?: boolean }): Pro
   if (opts?.mock || !botToken) {
     transport = new LocalMockTransport(db);
     if (!botToken) {
-      process.stderr.write("[agentroom-daemon] No bot token found; running in local mock mode.\n");
+      const msg = "[agentroom-daemon] No bot token found; running in local mock mode.";
+      process.stderr.write(`${msg}\n`);
+      appendDaemonLog(msg);
     }
   } else {
     const discord = new DiscordRoomTransport(db);
@@ -58,7 +61,7 @@ export async function startDaemon(opts?: { port?: number; mock?: boolean }): Pro
     transport = discord;
   }
 
-  const authToken = generateLoopbackToken();
+  const authToken = getOrCreateLoopbackToken();
   const host = "127.0.0.1";
   const desiredPort = opts?.port ?? Number(process.env.AGENTROOM_PORT ?? 47821);
 
@@ -90,7 +93,9 @@ export async function startDaemon(opts?: { port?: number; mock?: boolean }): Pro
     startedAt: Date.now(),
   });
 
-  process.stderr.write(`[agentroom-daemon] Listening at ${address} (secret backend: ${secrets.backend})\n`);
+  const listenMsg = `[agentroom-daemon] Listening at ${address} (pid ${process.pid}, mock: ${Boolean(transport.isMock)}, secret backend: ${secrets.backend})`;
+  process.stderr.write(`${listenMsg}\n`);
+  appendDaemonLog(listenMsg);
 
   const shutdown = async () => {
     removeRuntimeInfoIfOwned(process.pid);
@@ -116,7 +121,9 @@ if (isMain) {
   const portIdx = process.argv.indexOf("--port");
   const port = portIdx !== -1 ? Number(process.argv[portIdx + 1]) : undefined;
   void startDaemon({ mock, port }).catch((err) => {
-    process.stderr.write(`[agentroom-daemon] Fatal: ${err instanceof Error ? err.message : String(err)}\n`);
+    const msg = `[agentroom-daemon] Fatal: ${err instanceof Error ? err.message : String(err)}`;
+    process.stderr.write(`${msg}\n`);
+    appendDaemonLog(msg);
     process.exit(1);
   });
 }
