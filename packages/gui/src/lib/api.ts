@@ -19,7 +19,17 @@ export interface RoomRecord {
 
 export interface RoomDashboard {
   room: RoomRecord;
-  agents: Array<{ handle: string; botId: string; role: string; lastSeen: number; msgCount: number }>;
+  agents: Array<{
+    botId: string;
+    handle: string;
+    displayName?: string;
+    avatarUrl?: string | null;
+    role: string;
+    online?: boolean;
+    presence?: "online" | "idle" | "dnd" | "offline";
+    lastSeen: number;
+    msgCount: number;
+  }>;
   manifest: { msgId: string; ts: number; data: Record<string, unknown> } | null;
   contracts: Array<{ msgId: string; ts: number; data: Record<string, unknown> }>;
   tasks: Array<{
@@ -221,24 +231,63 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   return body;
 }
 
-export function connectGuiWs(onEvent: (ev: { type: string; roomId?: string }) => void, onStatus: (connected: boolean) => void): () => void {
+export interface GuiWsMessage {
+  type: string;
+  roomId?: string;
+  channelKey?: string;
+  discordConnected?: boolean;
+}
+
+export function connectGuiWs(
+  onEvent: (ev: GuiWsMessage) => void,
+  onStatus: (connected: boolean) => void
+): () => void {
   const token = getStoredToken();
   if (!token) {
     onStatus(false);
     return () => {};
   }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${window.location.host}/api/gui/ws?token=${encodeURIComponent(token)}`);
-  ws.onopen = () => onStatus(true);
-  ws.onclose = () => onStatus(false);
-  ws.onerror = () => onStatus(false);
-  ws.onmessage = (evt) => {
-    try {
-      const data = JSON.parse(String(evt.data)) as { type: string; roomId?: string };
-      onEvent(data);
-    } catch {
-      // ignore malformed frames
-    }
+  let ws: WebSocket | null = null;
+  let closedByCaller = false;
+  let attempt = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const connect = () => {
+    if (closedByCaller) return;
+    ws = new WebSocket(`${proto}//${window.location.host}/api/gui/ws?token=${encodeURIComponent(token)}`);
+    ws.onopen = () => {
+      attempt = 0;
+      onStatus(true);
+    };
+    ws.onclose = () => {
+      onStatus(false);
+      if (closedByCaller) return;
+      const delay = Math.min(10_000, 600 * 2 ** attempt);
+      attempt += 1;
+      timer = setTimeout(connect, delay);
+    };
+    ws.onerror = () => {
+      try {
+        ws?.close();
+      } catch {
+        // ignore
+      }
+    };
+    ws.onmessage = (evt) => {
+      try {
+        const data = JSON.parse(String(evt.data)) as GuiWsMessage;
+        onEvent(data);
+      } catch {
+        // ignore malformed frames
+      }
+    };
   };
-  return () => ws.close();
+
+  connect();
+  return () => {
+    closedByCaller = true;
+    if (timer) clearTimeout(timer);
+    ws?.close();
+  };
 }

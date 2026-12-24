@@ -3,6 +3,7 @@ import {
   Client,
   GatewayIntentBits,
   Partials,
+  type GuildMember,
   type Message,
   type TextChannel,
 } from "discord.js";
@@ -24,6 +25,22 @@ export interface SendResult {
   attached: boolean;
 }
 
+export interface LiveBotMember {
+  id: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string;
+  online: boolean;
+  presence: "online" | "idle" | "dnd" | "offline";
+}
+
+export interface TransportCallbacks {
+  onReady?: (botId: string | null) => void;
+  onStatusChange?: (connected: boolean) => void;
+  onMembersChanged?: (roomId: string, bots: LiveBotMember[]) => void;
+  onMessageIngested?: (ev: { roomId: string; channelKey: ChannelKey; msgId: string; op: string }) => void;
+}
+
 export interface RoomTransport {
   readonly connected: boolean;
   readonly botId: string | null;
@@ -36,6 +53,9 @@ export interface RoomTransport {
   ): Promise<SendResult>;
   provision(guildId: string, keys?: ChannelKey[]): Promise<{ channels: Record<ChannelKey, string>; created: ChannelKey[] }>;
   backfillRoom(room: RoomRecord): Promise<number>;
+  getLiveBots(roomId: string): LiveBotMember[];
+  syncGuildMembers(roomId: string): Promise<LiveBotMember[]>;
+  setCallbacks(callbacks: TransportCallbacks): void;
   close(): Promise<void>;
 }
 
@@ -119,41 +139,120 @@ export class LocalMockTransport implements RoomTransport {
     return 0;
   }
 
+  getLiveBots(_roomId: string): LiveBotMember[] {
+    return [];
+  }
+
+  async syncGuildMembers(_roomId: string): Promise<LiveBotMember[]> {
+    return [];
+  }
+
+  setCallbacks(_callbacks: TransportCallbacks): void {
+    // No-op in mock transport
+  }
+
   async close(): Promise<void> {
     this.connected = false;
   }
+}
+
+function memberToLiveBot(member: GuildMember): LiveBotMember {
+  const status = member.presence?.status;
+  const presence: LiveBotMember["presence"] =
+    status === "online" || status === "idle" || status === "dnd" ? status : "offline";
+  return {
+    id: member.id,
+    username: member.user.username,
+    displayName: member.displayName || member.user.globalName || member.user.username,
+    avatarUrl: member.user.displayAvatarURL({ extension: "png", size: 128 }),
+    online: presence !== "offline",
+    presence,
+  };
 }
 
 /**
  * Production Discord Gateway transport backed by discord.js + rate-limit queue.
  */
 export class DiscordRoomTransport implements RoomTransport {
-  private readonly client: Client;
+  private client: Client;
   private readonly queue = new OutboundRateLimitQueue();
+  private readonly liveBots = new Map<string, Map<string, LiveBotMember>>();
+  private callbacks: TransportCallbacks = {};
   public connected = false;
   public botId: string | null = null;
 
   constructor(private readonly db: DaemonDatabase) {
-    this.client = new Client({
-      intents: [
-        GatewayIntentBits.Guilds,
-        GatewayIntentBits.GuildMessages,
-        GatewayIntentBits.GuildMessageReactions,
-        GatewayIntentBits.MessageContent,
-      ],
+    this.client = this.buildClient(true, process.env.AGENTROOM_DISABLE_PRESENCES !== "1");
+    this.attachListeners(this.client);
+  }
+
+  setCallbacks(callbacks: TransportCallbacks): void {
+    this.callbacks = callbacks;
+  }
+
+  private buildClient(includeMembers: boolean, includePresences: boolean): Client {
+    const intents = [
+      GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.GuildMessageReactions,
+      GatewayIntentBits.MessageContent,
+    ];
+    if (includeMembers) intents.push(GatewayIntentBits.GuildMembers);
+    if (includePresences) intents.push(GatewayIntentBits.GuildPresences);
+    return new Client({
+      intents,
       partials: [Partials.Message, Partials.Channel, Partials.Reaction],
     });
+  }
 
-    this.client.once("ready", () => {
+  private attachListeners(client: Client): void {
+    client.once("ready", () => {
       this.connected = true;
-      this.botId = this.client.user?.id ?? null;
+      this.botId = client.user?.id ?? null;
+      this.callbacks.onReady?.(this.botId);
+      this.callbacks.onStatusChange?.(true);
+      // Hydrate all registered rooms immediately on connect
+      for (const room of this.db.listRooms()) {
+        void this.syncGuildMembers(room.roomId).catch(() => {});
+        void this.backfillRoom(room).catch(() => {});
+      }
     });
 
-    this.client.on("messageCreate", (msg) => {
+    client.on("shardDisconnect", () => {
+      this.connected = false;
+      this.callbacks.onStatusChange?.(false);
+    });
+
+    client.on("shardResume", () => {
+      this.connected = true;
+      this.callbacks.onStatusChange?.(true);
+    });
+
+    client.on("messageCreate", (msg) => {
       void this.handleInbound(msg);
     });
 
-    this.client.on("messageReactionAdd", async (reaction, user) => {
+    client.on("guildMemberAdd", (member) => {
+      if (!member.user.bot) return;
+      void this.syncGuildMembers(member.guild.id).catch(() => {});
+    });
+
+    client.on("guildMemberRemove", (member) => {
+      if (!member.user?.bot) return;
+      void this.syncGuildMembers(member.guild.id).catch(() => {});
+    });
+
+    client.on("presenceUpdate", (_oldP, newP) => {
+      const guildId = newP.guild?.id;
+      const member = newP.member;
+      if (!guildId || !member?.user?.bot) return;
+      const map = this.liveBots.get(guildId) ?? new Map<string, LiveBotMember>();
+      map.set(member.id, memberToLiveBot(member));
+      this.liveBots.set(guildId, map);
+      this.callbacks.onMembersChanged?.(guildId, [...map.values()]);
+    });
+
+    client.on("messageReactionAdd", async (reaction, user) => {
       try {
         if (user.bot || reaction.emoji.name !== "✅") return;
         const fullReaction = reaction.partial ? await reaction.fetch() : reaction;
@@ -193,6 +292,12 @@ export class DiscordRoomTransport implements RoomTransport {
         if (chKey === "manifest") {
           this.db.setPhase(room.roomId, "LOCKED");
         }
+        this.callbacks.onMessageIngested?.({
+          roomId: room.roomId,
+          channelKey: chKey,
+          msgId: `hitl-${msg.id}-${user.id}`,
+          op: "GATE_EVENT",
+        });
         try {
           await this.sendWire(room, chKey, gatePayload);
         } catch {
@@ -204,16 +309,72 @@ export class DiscordRoomTransport implements RoomTransport {
     });
   }
 
-  async login(botToken: string): Promise<void> {
-    await this.client.login(botToken);
+  private async attemptLogin(client: Client, botToken: string): Promise<void> {
+    await client.login(botToken);
     if (!this.connected) {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("Discord Gateway ready timeout")), 15000);
-        this.client.once("ready", () => {
+        client.once("ready", () => {
           clearTimeout(timer);
           resolve();
         });
       });
+    }
+  }
+
+  async login(botToken: string): Promise<void> {
+    // Graceful intent fallback: try Members+Presences -> Members only -> Base intents
+    const attempts: Array<[boolean, boolean]> = [
+      [true, process.env.AGENTROOM_DISABLE_PRESENCES !== "1"],
+      [true, false],
+      [false, false],
+    ];
+    let lastErr: unknown;
+    for (let i = 0; i < attempts.length; i++) {
+      const [incMembers, incPresences] = attempts[i]!;
+      if (i > 0) {
+        try {
+          await this.client.destroy();
+        } catch {
+          // ignore
+        }
+        this.client = this.buildClient(incMembers, incPresences);
+        this.attachListeners(this.client);
+      }
+      try {
+        await this.attemptLogin(this.client, botToken);
+        return;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/disallowed intent/i.test(msg)) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error("Discord login failed");
+  }
+
+  getLiveBots(roomId: string): LiveBotMember[] {
+    const map = this.liveBots.get(roomId);
+    return map ? [...map.values()] : [];
+  }
+
+  async syncGuildMembers(roomId: string): Promise<LiveBotMember[]> {
+    try {
+      const guild = await this.client.guilds.fetch(roomId);
+      const members = await guild.members.fetch();
+      const map = new Map<string, LiveBotMember>();
+      for (const member of members.values()) {
+        if (!member.user.bot) continue;
+        map.set(member.id, memberToLiveBot(member));
+      }
+      this.liveBots.set(roomId, map);
+      const list = [...map.values()];
+      this.callbacks.onMembersChanged?.(roomId, list);
+      return list;
+    } catch {
+      return this.getLiveBots(roomId);
     }
   }
 
@@ -274,6 +435,14 @@ export class DiscordRoomTransport implements RoomTransport {
     });
     if (payload.op === "GATE_EVENT" && payload.st === "APPROVED" && payload.target === "MANIFEST") {
       this.db.setPhase(room.roomId, "LOCKED");
+    }
+    if (inserted && !decision.suppressed && !allowSelf) {
+      this.callbacks.onMessageIngested?.({
+        roomId: room.roomId,
+        channelKey,
+        msgId: msg.id,
+        op: payload.op,
+      });
     }
     return inserted;
   }

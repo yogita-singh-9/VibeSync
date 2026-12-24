@@ -15,6 +15,7 @@ import {
   SubmitRoleBidInputSchema,
   UpdateTaskStatusInputSchema,
   UpsertManifestInputSchema,
+  WaitForUpdatesInputSchema,
 } from "@agentroom/schemas";
 import type { z } from "zod";
 import { callDaemonTool } from "./daemon-client.js";
@@ -136,5 +137,11 @@ export function registerAgentRoomTools(server: McpServer): void {
     "pull_artifact",
     "Pull a specific artifact folder/SHA referenced by an ARTIFACT_PUSH pointer from the Room Sync Repo into the local workspace.",
     PullArtifactInputSchema
+  );
+  register(
+    server,
+    "wait_for_updates",
+    "Blocking zero-token long-poll: waits until a relevant Discord update arrives (up to timeout_sec) or returns immediately if unread events already exist.",
+    WaitForUpdatesInputSchema
   );
 }

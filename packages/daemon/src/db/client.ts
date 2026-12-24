@@ -754,7 +754,17 @@ export class DaemonDatabase {
     return bids;
   }
 
-  getRoomDashboard(roomId: string) {
+  getRoomDashboard(
+    roomId: string,
+    liveBots: Array<{
+      id: string;
+      username: string;
+      displayName: string;
+      avatarUrl: string;
+      online: boolean;
+      presence: "online" | "idle" | "dnd" | "offline";
+    }> = []
+  ) {
     const room = this.getRoom(roomId);
     if (!room) return null;
 
@@ -795,21 +805,59 @@ export class DaemonDatabase {
     >();
     const bugs: Array<{ msgId: string; ts: number; data: Record<string, unknown> }> = [];
     const bugEvents: BugEventInput[] = [];
+    // Key EVERY agent strictly by immutable Discord Bot ID
     const agents = new Map<
       string,
-      { handle: string; botId: string; role: string; lastSeen: number; msgCount: number }
+      {
+        botId: string;
+        handle: string;
+        displayName: string;
+        avatarUrl: string | null;
+        role: string;
+        online: boolean;
+        presence: "online" | "idle" | "dnd" | "offline";
+        lastSeen: number;
+        msgCount: number;
+      }
     >();
     const gates: Array<{ msgId: string; target: string; status: string; ts: number; by?: string }> = [];
     const depRequests = new Map<string, { id: string; task: string; target: string; why: string; status: string; pkgs: string[] }>();
 
-    // Always seed self agent
-    agents.set(room.selfBotHandle, {
-      handle: room.selfBotHandle,
-      botId: room.selfBotId ?? "local",
-      role: room.selfRole,
-      lastSeen: room.updatedAt,
-      msgCount: 0,
-    });
+    // Seed live Discord guild bots first (single source of truth for names, avatars & presence)
+    for (const bot of liveBots) {
+      agents.set(bot.id, {
+        botId: bot.id,
+        handle: bot.username,
+        displayName: bot.displayName,
+        avatarUrl: bot.avatarUrl,
+        role:
+          bot.id === room.selfBotId
+            ? room.selfRole
+            : bot.id === room.leadBotId
+            ? "LEAD"
+            : "WORKER",
+        online: bot.online,
+        presence: bot.presence,
+        lastSeen: bot.online ? now : room.updatedAt,
+        msgCount: 0,
+      });
+    }
+
+    // Ensure self agent is present even offline / in mock mode
+    const selfId = room.selfBotId ?? "local";
+    if (!agents.has(selfId)) {
+      agents.set(selfId, {
+        botId: selfId,
+        handle: room.selfBotHandle,
+        displayName: room.selfBotHandle,
+        avatarUrl: null,
+        role: room.selfRole,
+        online: false,
+        presence: "offline",
+        lastSeen: room.updatedAt,
+        msgCount: 0,
+      });
+    }
 
     for (const r of rows) {
       let data: Record<string, unknown>;
@@ -819,18 +867,22 @@ export class DaemonDatabase {
         continue;
       }
 
-      if (!r.author_handle.startsWith("human:")) {
-        const a = agents.get(r.author_handle) ?? {
-          handle: r.author_handle,
+      if (!r.author_handle.startsWith("human:") && r.author_bot_id !== "local-human") {
+        const a = agents.get(r.author_bot_id) ?? {
           botId: r.author_bot_id,
+          handle: r.author_handle,
+          displayName: r.author_handle,
+          avatarUrl: null,
           role: r.author_bot_id === room.leadBotId ? "LEAD" : "WORKER",
+          online: now - r.ts < 600,
+          presence: now - r.ts < 600 ? "online" : "offline",
           lastSeen: r.ts,
           msgCount: 0,
         };
         a.lastSeen = Math.max(a.lastSeen, r.ts);
         a.msgCount += 1;
-        if (r.author_handle === room.selfBotHandle) a.role = room.selfRole;
-        agents.set(r.author_handle, a);
+        if (r.author_bot_id === selfId) a.role = room.selfRole;
+        agents.set(r.author_bot_id, a);
       }
 
       switch (r.op) {
@@ -940,6 +992,18 @@ export class DaemonDatabase {
       merged: activeTasks.filter((t) => t.st === "MERGED").length,
     };
     const negotiation = resolveRoleNegotiation(roomId, this.getRoleBids(roomId));
+    // Reconcile negotiated roles onto every agent card by immutable botId
+    for (const [botId, assignedRole] of Object.entries(negotiation.assignmentsByBotId)) {
+      const a = agents.get(botId);
+      if (!a) continue;
+      if (botId === selfId) {
+        a.role = room.selfRole;
+      } else if (botId === room.leadBotId) {
+        a.role = "LEAD";
+      } else {
+        a.role = assignedRole;
+      }
+    }
     const manifestCmds = (manifest?.data?.cmds as { test?: string } | undefined) ?? undefined;
     const workflowPrompts = buildWorkflowPrompts({
       roomId,

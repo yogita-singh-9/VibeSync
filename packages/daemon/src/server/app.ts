@@ -24,6 +24,7 @@ import {
   SubmitRoleBidInputSchema,
   UpdateTaskStatusInputSchema,
   UpsertManifestInputSchema,
+  WaitForUpdatesInputSchema,
   type ToolErr,
   type WireMessage,
 } from "@agentroom/schemas";
@@ -40,6 +41,7 @@ import { verifyRemoteBranchSha } from "../engine/git-check.js";
 import { acquireLocks, checkLockConflicts } from "../engine/locks.js";
 import { computeTieBreakerHash, resolveRoleNegotiation } from "../engine/negotiation.js";
 import { buildWorkflowPrompts } from "../engine/prompts.js";
+import { RoomEventBus } from "../engine/room-events.js";
 import { buildBootstrapSnapshot, fetchUnreadDeltas } from "../engine/sync.js";
 import { GuiEventHub } from "./ws.js";
 
@@ -134,7 +136,30 @@ function resolveDefaultMcpEntry(): string {
 export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
   const { db, transport, authToken } = opts;
   const hub = new GuiEventHub();
+  const roomEvents = new RoomEventBus();
   const app = Fastify({ logger: false, bodyLimit: 512 * 1024 });
+
+  // Wire live Discord Gateway callbacks -> EventEmitter + WebSocket + MCP Resource notifications
+  transport.setCallbacks({
+    onReady: () => {
+      hub.broadcast({ type: "DISCORD_STATUS", discordConnected: true });
+      hub.broadcast({ type: "SETUP_UPDATED" });
+    },
+    onStatusChange: (connected) => {
+      hub.broadcast({ type: "DISCORD_STATUS", discordConnected: connected });
+    },
+    onMembersChanged: (roomId) => {
+      hub.broadcast({ type: "MEMBER_UPDATE", roomId });
+    },
+    onMessageIngested: (ev) => {
+      roomEvents.emitUpdate(ev);
+      if (ev.channelKey === "tasks" || ev.channelKey === "qa") {
+        hub.broadcast({ type: "TASK_UPDATE", roomId: ev.roomId, channelKey: ev.channelKey });
+      }
+      hub.broadcast({ type: "ROOM_STATE_SYNC", roomId: ev.roomId, channelKey: ev.channelKey });
+      hub.broadcast({ type: "RESOURCE_UPDATED", roomId: ev.roomId, channelKey: ev.channelKey });
+    },
+  });
 
   void app.register(fastifyWebsocket);
 
@@ -237,6 +262,11 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       selfRole: room.selfRole,
       repoPath: room.repoPath,
     });
+    // Hydrate real Discord bots + channel history right when joining/creating a room
+    void transport.syncGuildMembers(room.roomId).catch(() => {});
+    void transport.backfillRoom(room).then(() => {
+      hub.broadcast({ type: "ROOM_STATE_SYNC", roomId: room.roomId });
+    }).catch(() => {});
     hub.broadcast({ type: "ROOM_UPDATED", roomId: room.roomId });
     return { ok: true, room, created };
   });
@@ -254,7 +284,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
   // --- GUI APIs ---
   app.get("/api/gui/rooms/:roomId/snapshot", async (req, reply) => {
     const { roomId } = req.params as { roomId: string };
-    const snap = db.getRoomDashboard(roomId);
+    const snap = db.getRoomDashboard(roomId, transport.getLiveBots(roomId));
     if (!snap) return reply.code(404).send(err("ROOM_NOT_FOUND", `Room ${roomId} not found`));
     return { ok: true, snapshot: snap };
   });
@@ -839,6 +869,29 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     }
   });
 
+  app.post("/api/setup/editors/rules", async (req, reply) => {
+    const parsed = z
+      .object({
+        roomId: GuildIdSchema.optional(),
+        repoPath: z.string().min(1).max(400).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", "Invalid rules payload"));
+    const room = parsed.data.roomId ? db.getRoom(parsed.data.roomId) : db.listRooms()[0] ?? null;
+    const targetPath = parsed.data.repoPath ?? room?.repoPath;
+    if (!targetPath) {
+      return reply.code(400).send(err("SCHEMA_INVALID", "Set a Local Git Repo Path in room settings first."));
+    }
+    const updated = syncAgentRuleFiles({
+      roomId: room?.roomId ?? "ROOM_ID",
+      roomName: room?.name ?? "VibeSync Room",
+      selfBotHandle: room?.selfBotHandle ?? "agent-bot",
+      selfRole: room?.selfRole ?? "WORKER",
+      repoPath: targetPath,
+    });
+    return { ok: true, updated };
+  });
+
   app.get("/api/gui/role-templates", async () => ({
     ok: true,
     templates: db.listRoleTemplates(),
@@ -949,6 +1002,33 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     return null;
   }
 
+  function withUpdates<T extends Record<string, unknown>>(
+    room: NonNullable<ReturnType<typeof requireRoom>>,
+    response: T,
+    excludeMsgId?: string
+  ): T & { _updates?: unknown[] } {
+    // Only piggyback unread events from OTHER senders (never echo the outbound message just sent)
+    const peeked = fetchUnreadDeltas({
+      db,
+      room,
+      limit: 20,
+      peek: true,
+    });
+    const peerEvents = peeked.events.filter(
+      (ev) => ev.mid !== excludeMsgId && ev.from !== room.selfBotHandle
+    );
+    if (peerEvents.length === 0) return response;
+    // Advance cursors only for the returned peer events
+    const latestByChannel = new Map<string, string>();
+    for (const ev of peerEvents) {
+      latestByChannel.set(ev.ch, ev.mid);
+    }
+    for (const [ch, mid] of latestByChannel.entries()) {
+      db.advanceCursor(room.roomId, ch as "manifest" | "roleNeg" | "contracts" | "tasks" | "qa" | "teacher", mid);
+    }
+    return { ...response, _updates: peerEvents };
+  }
+
   async function publishWire(
     roomId: string,
     channelKey: "manifest" | "roleNeg" | "contracts" | "tasks" | "qa",
@@ -973,10 +1053,74 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       pinned: pin,
     });
     hub.broadcast({ type: "ROOM_UPDATED", roomId });
+    hub.broadcast({ type: "ROOM_STATE_SYNC", roomId, channelKey });
     return sent;
   }
 
-  // --- 15 MCP Tool Endpoints ---
+  // --- 16 MCP Tool Endpoints ---
+
+  app.post("/api/mcp/wait_for_updates", async (req, reply) => {
+    const parsed = WaitForUpdatesInputSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", parsed.error.issues[0]?.message ?? "Invalid input"));
+    const room = requireRoom(parsed.data.room);
+    if (!room) return reply.code(404).send(err("ROOM_NOT_FOUND", `Room ${parsed.data.room} not found`));
+    const roleErr = checkCustomRoleTool(room, "wait_for_updates");
+    if (roleErr) return reply.code(403).send(roleErr);
+
+    const readPeerDeltas = () => {
+      const peeked = fetchUnreadDeltas({
+        db,
+        room,
+        channels: parsed.data.channels,
+        limit: parsed.data.limit,
+        peek: true,
+      });
+      const peerEvents = peeked.events.filter((ev) => ev.from !== room.selfBotHandle);
+      if (peerEvents.length > 0) {
+        const latestByChannel = new Map<string, string>();
+        for (const ev of peerEvents) {
+          latestByChannel.set(ev.ch, ev.mid);
+        }
+        for (const [ch, mid] of latestByChannel.entries()) {
+          db.advanceCursor(room.roomId, ch as "manifest" | "roleNeg" | "contracts" | "tasks" | "qa" | "teacher", mid);
+        }
+      }
+      return { ...peeked, events: peerEvents };
+    };
+
+    // Return immediately if unread peer updates are already waiting
+    let deltas = readPeerDeltas();
+    if (deltas.events.length > 0) {
+      return { ...deltas, timed_out: false };
+    }
+
+    const customTpl = room.selfRole.startsWith("CUSTOM:") ? db.getRoleTemplate(room.selfRole) : null;
+    const waitChannels =
+      parsed.data.channels?.length
+        ? parsed.data.channels
+        : customTpl?.subscriptions?.length
+        ? customTpl.subscriptions
+        : (["manifest", "roleNeg", "contracts", "tasks", "qa", "teacher"] as const).slice();
+
+    const controller = new AbortController();
+    const onClose = () => controller.abort();
+    req.raw.once("close", onClose);
+    try {
+      const arrived = await roomEvents.waitForUpdate({
+        roomId: room.roomId,
+        channels: [...waitChannels],
+        timeoutMs: parsed.data.timeout_sec * 1000,
+        signal: controller.signal,
+      });
+      if (arrived) {
+        deltas = readPeerDeltas();
+        return { ...deltas, timed_out: false };
+      }
+      return { ok: true, paused: room.paused, more: false, drops: 0, events: [], timed_out: true };
+    } finally {
+      req.raw.off("close", onClose);
+    }
+  });
 
   app.post("/api/mcp/bootstrap_room", async (req, reply) => {
     const parsed = BootstrapRoomInputSchema.safeParse(req.body);
@@ -1045,7 +1189,8 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
           },
         },
       ]);
-      commit = preview.assignments;
+      // Store immutable Discord Bot IDs in Round-2 commit maps (never stale local handles)
+      commit = preview.assignmentsByBotId;
     }
     const payload: WireMessage = {
       v: 1,
@@ -1059,7 +1204,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       ts: nowSec(),
     };
     const sent = await publishWire(room!.roomId, "roleNeg", payload);
-    return { ok: true, op: "ROLE_BID", mid: sent.msgId, att: sent.attached, gate: "NONE" };
+    return withUpdates(room!, { ok: true, op: "ROLE_BID", mid: sent.msgId, att: sent.attached, gate: "NONE" });
   });
 
   app.post("/api/mcp/upsert_manifest", async (req, reply) => {
@@ -1080,13 +1225,13 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       ts: nowSec(),
     };
     const sent = await publishWire(room!.roomId, "manifest", payload, true);
-    return {
+    return withUpdates(room!, {
       ok: true,
       op: "MANIFEST_UPDATE",
       mid: sent.msgId,
       att: sent.attached,
       gate: parsed.data.request_lock ? "AWAITING_HITL" : "NONE",
-    };
+    });
   });
 
   app.post("/api/mcp/publish_contract", async (req, reply) => {
@@ -1108,13 +1253,13 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       ts: nowSec(),
     };
     const sent = await publishWire(room!.roomId, "contracts", payload, true);
-    return {
+    return withUpdates(room!, {
       ok: true,
       op: "CONTRACT_UPDATE",
       mid: sent.msgId,
       att: sent.attached,
       gate: parsed.data.request_lock ? "AWAITING_HITL" : "NONE",
-    };
+    });
   });
 
   app.post("/api/mcp/assign_task", async (req, reply) => {
@@ -1143,7 +1288,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     const sent = await publishWire(room!.roomId, "tasks", payload);
     acquireLocks(db, room!.roomId, payload.id, payload.own, payload.locks, payload.ttl_s);
     hub.broadcast({ type: "ROOM_UPDATED", roomId: room!.roomId });
-    return { ok: true, op: "TASK_ASSIGN", mid: sent.msgId, att: sent.attached, gate: "NONE" };
+    return withUpdates(room!, { ok: true, op: "TASK_ASSIGN", mid: sent.msgId, att: sent.attached, gate: "NONE" });
   });
 
   app.post("/api/mcp/update_task_status", async (req, reply) => {
@@ -1168,7 +1313,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       ts: nowSec(),
     };
     const sent = await publishWire(room!.roomId, "tasks", payload);
-    return { ok: true, op: "PROGRESS_UPDATE", mid: sent.msgId, att: sent.attached, gate: "NONE" };
+    return withUpdates(room!, { ok: true, op: "PROGRESS_UPDATE", mid: sent.msgId, att: sent.attached, gate: "NONE" });
   });
 
   app.post("/api/mcp/request_dependency", async (req, reply) => {
@@ -1186,7 +1331,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       ts: nowSec(),
     };
     const sent = await publishWire(room!.roomId, "tasks", payload);
-    return { ok: true, op: "DEP_REQUEST", mid: sent.msgId, att: sent.attached, gate: "NONE" };
+    return withUpdates(room!, { ok: true, op: "DEP_REQUEST", mid: sent.msgId, att: sent.attached, gate: "NONE" });
   });
 
   app.post("/api/mcp/resolve_dep_request", async (req, reply) => {
@@ -1208,7 +1353,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       ts: nowSec(),
     };
     const sent = await publishWire(room!.roomId, "tasks", payload);
-    return { ok: true, op: "DEP_DECISION", mid: sent.msgId, att: sent.attached, gate: "NONE" };
+    return withUpdates(room!, { ok: true, op: "DEP_DECISION", mid: sent.msgId, att: sent.attached, gate: "NONE" });
   });
 
   app.post("/api/mcp/submit_ready_for_qa", async (req, reply) => {
@@ -1237,7 +1382,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       ts: nowSec(),
     };
     const sent = await publishWire(room!.roomId, "tasks", payload);
-    return { ok: true, op: "READY_FOR_QA", mid: sent.msgId, att: sent.attached, gate: "NONE" };
+    return withUpdates(room!, { ok: true, op: "READY_FOR_QA", mid: sent.msgId, att: sent.attached, gate: "NONE" });
   });
 
   app.post("/api/mcp/report_bug", async (req, reply) => {
@@ -1258,7 +1403,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       ts: nowSec(),
     };
     const sent = await publishWire(room!.roomId, "qa", payload);
-    return { ok: true, op: "BUG_REPORT", mid: sent.msgId, att: sent.attached, gate: "NONE" };
+    return withUpdates(room!, { ok: true, op: "BUG_REPORT", mid: sent.msgId, att: sent.attached, gate: "NONE" });
   });
 
   app.post("/api/mcp/heartbeat_lock", async (req, reply) => {
@@ -1306,7 +1451,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       // Non-fatal if offline
     }
     hub.broadcast({ type: "ROOM_UPDATED", roomId: room.roomId });
-    return { ok: true, task_id: parsed.data.task_id, exp, revoked: false };
+    return withUpdates(room, { ok: true, task_id: parsed.data.task_id, exp, revoked: false });
   });
 
   app.post("/api/mcp/post_teacher_note", async (req, reply) => {
@@ -1335,7 +1480,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       ts: nowSec(),
     });
     hub.broadcast({ type: "TEACHER_NOTE", roomId: room.roomId });
-    return { ok: true, op: "TEACHER_NOTE", mid: sent.msgId, att: sent.attached, gate: "NONE" };
+    return withUpdates(room, { ok: true, op: "TEACHER_NOTE", mid: sent.msgId, att: sent.attached, gate: "NONE" });
   });
 
   app.post("/api/mcp/push_artifact", async (req, reply) => {
@@ -1374,7 +1519,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
         ts: nowSec(),
       };
       const sent = await publishWire(room!.roomId, parsed.data.channel, payload);
-      return {
+      return withUpdates(room!, {
         ok: true,
         op: "ARTIFACT_PUSH",
         id: artId,
@@ -1385,7 +1530,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
         path: pushed.path,
         sha: pushed.sha,
         files: pushed.files,
-      };
+      });
     } catch (e) {
       return reply.code(500).send(err("INTERNAL_ERROR", e instanceof Error ? e.message : "Failed to push artifact"));
     }
@@ -1435,7 +1580,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
         sha,
         destDir: parsed.data.dest_dir,
       });
-      return { ok: true, ...pulled };
+      return withUpdates(room, { ok: true, ...pulled });
     } catch (e) {
       return reply.code(500).send(err("INTERNAL_ERROR", e instanceof Error ? e.message : "Failed to pull artifact"));
     }

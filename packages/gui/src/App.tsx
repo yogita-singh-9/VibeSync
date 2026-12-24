@@ -35,6 +35,7 @@ export function App() {
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [templates, setTemplates] = useState<RoleTemplate[]>([]);
   const [wsOnline, setWsOnline] = useState(false);
+  const [liveDiscordConnected, setLiveDiscordConnected] = useState<boolean | null>(null);
 
   const loadGlobal = useCallback(async () => {
     if (!token) return;
@@ -46,6 +47,7 @@ export function App() {
     ]);
     setRooms(rRes.rooms);
     setSetupStatus(sRes);
+    setLiveDiscordConnected(sRes.discordConnected);
     setTemplates(tRes.templates);
     setGuilds(gRes.guilds);
     setActiveRoomId((prev) => prev ?? rRes.rooms[0]?.roomId ?? null);
@@ -90,7 +92,15 @@ export function App() {
   useEffect(() => {
     if (!token) return;
     return connectGuiWs((ev) => {
-      if (ev.type === "ROOM_UPDATED" || ev.type === "TEACHER_NOTE") {
+      if (ev.type === "DISCORD_STATUS" && typeof ev.discordConnected === "boolean") {
+        setLiveDiscordConnected(ev.discordConnected);
+      } else if (
+        ev.type === "ROOM_UPDATED" ||
+        ev.type === "ROOM_STATE_SYNC" ||
+        ev.type === "MEMBER_UPDATE" ||
+        ev.type === "TASK_UPDATE" ||
+        ev.type === "TEACHER_NOTE"
+      ) {
         void loadGlobal();
         if (!ev.roomId || ev.roomId === activeRoomId) {
           void loadSnapshot(activeRoomId);
@@ -163,8 +173,9 @@ export function App() {
     { id: "settings", label: "Settings", icon: <SettingsIcon className="h-4 w-4 shrink-0" /> },
   ];
 
-  // Single accurate connection pill
-  const isConnected = wsOnline && (Boolean(setupStatus?.discordConnected) || Boolean(setupStatus?.mockMode));
+  // Single accurate connection pill bound directly to live discord.js ready state + WS health
+  const discordReady = liveDiscordConnected ?? Boolean(setupStatus?.discordConnected);
+  const isConnected = wsOnline && (discordReady || Boolean(setupStatus?.mockMode));
 
   return (
     <div className="min-h-screen w-full flex bg-zinc-950 text-zinc-100">

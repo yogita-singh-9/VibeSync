@@ -88,16 +88,17 @@ export function resolveRoleNegotiation(roomId: string, bids: BidEntry[]): Negoti
     };
   }
 
-  // Keep latest bid per botHandle (Round 2 supersedes Round 1)
-  const latestByHandle = new Map<string, BidEntry>();
+  // Keep latest bid per immutable Discord Bot ID (Round 2 supersedes Round 1)
+  const latestByBotId = new Map<string, BidEntry>();
   let maxRound: 1 | 2 = 1;
   const round2Commits: Array<Record<string, RoleId>> = [];
 
   for (const b of bids) {
     if (b.payload.rnd === 2) maxRound = 2;
-    const prev = latestByHandle.get(b.botHandle);
+    const key = b.botId || b.botHandle;
+    const prev = latestByBotId.get(key);
     if (!prev || b.payload.rnd > prev.payload.rnd || (b.payload.rnd === prev.payload.rnd && b.ts >= prev.ts)) {
-      latestByHandle.set(b.botHandle, b);
+      latestByBotId.set(key, b);
     }
     if (b.payload.rnd === 2 && b.payload.commit && Object.keys(b.payload.commit).length > 0) {
       round2Commits.push(b.payload.commit);
@@ -105,7 +106,7 @@ export function resolveRoleNegotiation(roomId: string, bids: BidEntry[]): Negoti
   }
 
   // Prepare sortable candidates
-  const rawCandidates: Array<Omit<RankedCandidate, "assignedRole">> = [...latestByHandle.values()].map(
+  const rawCandidates: Array<Omit<RankedCandidate, "assignedRole">> = [...latestByBotId.values()].map(
     (entry) => ({
       botId: entry.botId,
       botHandle: entry.botHandle,
@@ -154,8 +155,14 @@ export function resolveRoleNegotiation(roomId: string, bids: BidEntry[]): Negoti
     consensusMatch = round2Commits.every((c) => canonical(c) === firstKey);
     if (consensusMatch) {
       const agreed = round2Commits[0]!;
-      const allPresent = rawCandidates.every((c) => Boolean(agreed[c.botHandle]));
-      if (allPresent) {
+      // Support both immutable botId-keyed commit maps (preferred) and legacy botHandle-keyed maps
+      const allPresentById = rawCandidates.every((c) => Boolean(agreed[c.botId]));
+      const allPresentByHandle = rawCandidates.every((c) => Boolean(agreed[c.botHandle]));
+      if (allPresentById) {
+        for (const c of rawCandidates) {
+          assignments[c.botHandle] = agreed[c.botId]!;
+        }
+      } else if (allPresentByHandle) {
         Object.assign(assignments, agreed);
       } else {
         consensusMatch = false;

@@ -71,6 +71,7 @@ export function SetupWizard({ status, guilds: initialGuilds, onRefresh, onDone, 
   const [editors, setEditors] = useState<EditorInfo[]>([]);
   const [connectingEditor, setConnectingEditor] = useState<string | null>(null);
   const [editorMessage, setEditorMessage] = useState<string | null>(null);
+  const [autoSyncRules, setAutoSyncRules] = useState(true);
   const [showManualJson, setShowManualJson] = useState(false);
   const [manualTab, setManualTab] = useState<"claude" | "cursor" | "zed">("claude");
   const [copiedJson, setCopiedJson] = useState(false);
@@ -223,8 +224,20 @@ export function SetupWizard({ status, guilds: initialGuilds, onRefresh, onDone, 
       setEditors((prev) =>
         prev.map((e) => (e.id === editor.id ? { ...e, connected: true } : e))
       );
+      let ruleNote = "";
+      if (autoSyncRules && repoPath.trim()) {
+        try {
+          await apiFetch("/api/setup/editors/rules", {
+            method: "POST",
+            body: JSON.stringify({ roomId: createdRoomId ?? undefined, repoPath: repoPath.trim() }),
+          });
+          ruleNote = " Auto-sync rules were added to .cursorrules & CLAUDE.md.";
+        } catch {
+          // Non-fatal
+        }
+      }
       setEditorMessage(
-        `${editor.name} is connected!${res.backupPath ? " A backup of your previous settings was saved automatically." : ""}`
+        `${editor.name} is connected!${res.backupPath ? " Previous settings backed up automatically." : ""}${ruleNote}`
       );
     } catch (e) {
       setEditorMessage(
@@ -314,7 +327,7 @@ export function SetupWizard({ status, guilds: initialGuilds, onRefresh, onDone, 
               </a>
               <ul className="space-y-1.5 text-xs text-zinc-400 list-disc list-inside">
                 <li>Click <strong className="text-zinc-200">New Application</strong> and give it any name</li>
-                <li>Open the <strong className="text-zinc-200">Bot</strong> tab and enable <strong className="text-zinc-200">Message Content Intent</strong></li>
+                <li>Open the <strong className="text-zinc-200">Bot</strong> tab and enable both <strong className="text-zinc-200">Message Content Intent</strong> and <strong className="text-zinc-200">Server Members Intent</strong></li>
                 <li>Click <strong className="text-zinc-200">Reset Token</strong> and copy the token</li>
                 <li>Paste it below—we'll verify and detect everything automatically</li>
               </ul>
@@ -645,6 +658,20 @@ export function SetupWizard({ status, guilds: initialGuilds, onRefresh, onDone, 
                 </div>
               ))}
             </div>
+
+            <label className="flex items-start gap-2.5 rounded-xl border border-zinc-800 bg-zinc-950/50 px-4 py-3 text-xs text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoSyncRules}
+                onChange={(e) => setAutoSyncRules(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                <strong className="text-zinc-100">Auto-sync agent rules</strong> — append a short note to{" "}
+                <code>.cursorrules</code> and <code>CLAUDE.md</code> telling your AI to run{" "}
+                <code>get_updates()</code> at turn start and <code>wait_for_updates()</code> when waiting on teammates.
+              </span>
+            </label>
 
             {editorMessage && (
               <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">

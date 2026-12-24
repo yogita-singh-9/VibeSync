@@ -251,6 +251,14 @@ export const PullArtifactInputSchema = z.object({
   dest_dir: PosixGlobSchema.optional(),
 });
 
+// 16. wait_for_updates (Blocking long-poll backed by EventEmitter — zero token burn)
+export const WaitForUpdatesInputSchema = z.object({
+  room: GuildIdSchema,
+  channels: z.array(ChannelKeySchema).optional(),
+  timeout_sec: z.number().int().min(1).max(300).default(90),
+  limit: z.number().int().min(1).max(50).default(20),
+});
+
 export const DISCORD_PERMISSIONS = {
   FULL_AUTO_PROVISION: "309506206800",
   NO_MANAGE_ROLES: "309237771344",
@@ -273,5 +281,6 @@ export const MCP_TOOL_NAMES = [
   "post_teacher_note",
   "push_artifact",
   "pull_artifact",
+  "wait_for_updates",
 ] as const;
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number];

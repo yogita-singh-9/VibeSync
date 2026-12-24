@@ -18,13 +18,15 @@ const AGENTROOM_DIR = process.env.AGENTROOM_HOME
   : path.join(os.homedir(), ".agentroom");
 const LOCKFILE = path.join(AGENTROOM_DIR, "daemon.json");
 
-function readLockfile(): DaemonRuntimeInfo | null {
+export function readDaemonLockfile(): DaemonRuntimeInfo | null {
   try {
     return JSON.parse(fs.readFileSync(LOCKFILE, "utf8")) as DaemonRuntimeInfo;
   } catch {
     return null;
   }
 }
+
+const readLockfile = readDaemonLockfile;
 
 async function pingHealth(info: DaemonRuntimeInfo): Promise<boolean> {
   const controller = new AbortController();

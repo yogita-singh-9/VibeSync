@@ -1,13 +1,24 @@
 import type { WebSocket } from "ws";
 
 export interface GuiWsEvent {
-  type: "ROOM_UPDATED" | "TEACHER_NOTE" | "ROLE_TEMPLATES_UPDATED" | "SETUP_UPDATED";
+  type:
+    | "ROOM_UPDATED"
+    | "ROOM_STATE_SYNC"
+    | "MEMBER_UPDATE"
+    | "TASK_UPDATE"
+    | "DISCORD_STATUS"
+    | "RESOURCE_UPDATED"
+    | "TEACHER_NOTE"
+    | "ROLE_TEMPLATES_UPDATED"
+    | "SETUP_UPDATED";
   roomId?: string;
+  channelKey?: string;
+  discordConnected?: boolean;
   ts: number;
 }
 
 /**
- * Tracks authenticated localhost GUI WebSocket clients and broadcasts compact invalidation events.
+ * Tracks authenticated localhost GUI & MCP WebSocket clients and broadcasts live state events.
  */
 export class GuiEventHub {
   private readonly clients = new Set<WebSocket>();

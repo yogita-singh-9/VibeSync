@@ -281,20 +281,24 @@ export function Workspace({
             </div>
           ) : (
             agents.map((a) => {
-              const isSelf = a.handle === room.selfBotHandle;
-              const displayName = friendlyAgentName(
-                a.handle,
-                room.selfBotHandle,
-                setupStatus?.botName
-              );
+              const isSelf =
+                Boolean(room.selfBotId && a.botId === room.selfBotId) ||
+                a.handle === room.selfBotHandle;
+              const displayName =
+                a.displayName && a.displayName.trim()
+                  ? a.displayName
+                  : friendlyAgentName(a.handle, room.selfBotHandle, setupStatus?.botName);
               const isLead = room.leadBotId === a.botId || a.role === "LEAD";
-              const isOnline = now - a.lastSeen < 600 || (isSelf && Boolean(setupStatus?.discordConnected));
-              const avatarUrl = isSelf ? setupStatus?.botAvatarUrl : null;
-              const menuOpen = openAgentMenu === a.handle;
+              const isOnline =
+                typeof a.online === "boolean"
+                  ? a.online || (isSelf && Boolean(setupStatus?.discordConnected))
+                  : now - a.lastSeen < 600 || (isSelf && Boolean(setupStatus?.discordConnected));
+              const avatarUrl = a.avatarUrl ?? (isSelf ? setupStatus?.botAvatarUrl : null);
+              const menuOpen = openAgentMenu === a.botId;
 
               return (
                 <div
-                  key={a.handle}
+                  key={a.botId}
                   onClick={(e) => e.stopPropagation()}
                   className="relative flex items-center gap-3 rounded-xl border border-zinc-800/90 bg-zinc-900/70 pl-3 pr-2 py-2.5 min-w-[200px]"
                 >
@@ -307,7 +311,7 @@ export function Workspace({
                       />
                     ) : (
                       <div
-                        className={`h-9 w-9 rounded-full flex items-center justify-center text-xs font-semibold ${avatarColor(a.handle)}`}
+                        className={`h-9 w-9 rounded-full flex items-center justify-center text-xs font-semibold ${avatarColor(a.botId)}`}
                       >
                         {avatarInitials(displayName)}
                       </div>
@@ -316,7 +320,7 @@ export function Workspace({
                       className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-zinc-900 ${
                         isOnline ? "bg-emerald-400" : "bg-zinc-600"
                       }`}
-                      title={isOnline ? "Online" : "Idle"}
+                      title={a.presence ?? (isOnline ? "online" : "offline")}
                     />
                   </div>
 
@@ -330,7 +334,7 @@ export function Workspace({
                   </div>
 
                   <button
-                    onClick={() => setOpenAgentMenu(menuOpen ? null : a.handle)}
+                    onClick={() => setOpenAgentMenu(menuOpen ? null : a.botId)}
                     className="rounded-md p-1 text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
                     aria-label={`Manage ${displayName}`}
                   >
