@@ -34,6 +34,11 @@ export function Dashboard({ snapshot, templates, mockMode, onRefresh }: Props) {
   const [busy, setBusy] = useState(false);
   const [simulating, setSimulating] = useState(false);
   const [simError, setSimError] = useState<string | null>(null);
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  const [overrideOwn, setOverrideOwn] = useState("");
+  const [overrideSt, setOverrideSt] = useState("IN_PROGRESS");
+  const [overrideEta, setOverrideEta] = useState("");
+  const [overrideReleaseLocks, setOverrideReleaseLocks] = useState(false);
 
   // Local 1s tick to update lock TTL countdown smoothly
   useEffect(() => {
@@ -105,6 +110,32 @@ export function Dashboard({ snapshot, templates, mockMode, onRefresh }: Props) {
     await apiFetch(`/api/gui/rooms/${room.roomId}/locks/${encodeURIComponent(taskId)}/revoke`, {
       method: "POST",
     });
+    onRefresh();
+  };
+
+  const openTaskOverride = (t: RoomDashboard["tasks"][number]) => {
+    if (editingTaskId === t.id) {
+      setEditingTaskId(null);
+      return;
+    }
+    setEditingTaskId(t.id);
+    setOverrideOwn(t.own);
+    setOverrideSt(t.st === "ASSIGNED" ? "IN_PROGRESS" : t.st);
+    setOverrideEta(String(t.etaM));
+    setOverrideReleaseLocks(false);
+  };
+
+  const saveTaskOverride = async (taskId: string) => {
+    await apiFetch(`/api/gui/rooms/${room.roomId}/tasks/${encodeURIComponent(taskId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        own: overrideOwn.trim() || undefined,
+        st: overrideSt,
+        etaM: overrideEta.trim() ? Number(overrideEta) : undefined,
+        releaseLocks: overrideReleaseLocks,
+      }),
+    });
+    setEditingTaskId(null);
     onRefresh();
   };
 
@@ -257,18 +288,61 @@ export function Dashboard({ snapshot, templates, mockMode, onRefresh }: Props) {
                   <th className="py-3 pr-4">Status</th>
                   <th className="py-3 pr-4">QA / Merge</th>
                   <th className="py-3 pr-4">Branch / SHA</th>
-                  <th className="py-3 text-right">ETA</th>
+                  <th className="py-3 pr-4 text-right">ETA</th>
+                  <th className="py-3 text-right">Override</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/80">
                 {tasks.map((t) => (
-                  <tr key={t.id} className="hover:bg-slate-800/30 transition">
+                  <tr key={t.id} className="hover:bg-slate-800/30 transition align-top">
                     <td className="py-3.5 pr-4 font-mono font-medium text-indigo-300">{t.id}</td>
                     <td className="py-3.5 pr-4">
                       <div className="text-slate-100 font-medium">{t.title}</div>
                       {t.blk && (
                         <div className="text-xs text-rose-300 inline-flex items-center gap-1.5 mt-1">
                           <ShieldAlert className="h-3.5 w-3.5" /> {t.blk}
+                        </div>
+                      )}
+                      {editingTaskId === t.id && (
+                        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 p-3 text-xs">
+                          <input
+                            value={overrideOwn}
+                            onChange={(e) => setOverrideOwn(e.target.value)}
+                            placeholder="owner handle"
+                            className="w-32 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-100"
+                          />
+                          <select
+                            value={overrideSt}
+                            onChange={(e) => setOverrideSt(e.target.value)}
+                            className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-100"
+                          >
+                            <option value="IN_PROGRESS">IN_PROGRESS</option>
+                            <option value="BLOCKED">BLOCKED</option>
+                            <option value="READY_FOR_QA">READY_FOR_QA</option>
+                            <option value="QA_ACTIVE">QA_ACTIVE</option>
+                            <option value="CHANGES_REQ">CHANGES_REQ</option>
+                            <option value="MERGED">MERGED</option>
+                          </select>
+                          <input
+                            value={overrideEta}
+                            onChange={(e) => setOverrideEta(e.target.value)}
+                            placeholder="ETA min"
+                            className="w-20 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-100"
+                          />
+                          <label className="inline-flex items-center gap-1 text-slate-300">
+                            <input
+                              type="checkbox"
+                              checked={overrideReleaseLocks}
+                              onChange={(e) => setOverrideReleaseLocks(e.target.checked)}
+                            />
+                            Release locks
+                          </label>
+                          <button
+                            onClick={() => saveTaskOverride(t.id)}
+                            className="rounded bg-indigo-600 px-2.5 py-1 font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+                          >
+                            Save
+                          </button>
                         </div>
                       )}
                     </td>
@@ -302,7 +376,15 @@ export function Dashboard({ snapshot, templates, mockMode, onRefresh }: Props) {
                     <td className="py-3.5 pr-4 font-mono text-xs text-slate-400">
                       {t.br} {t.sha ? `@ ${t.sha.slice(0, 7)}` : ""}
                     </td>
-                    <td className="py-3.5 text-right text-sm font-medium text-slate-200">{t.etaM}m</td>
+                    <td className="py-3.5 pr-4 text-right text-sm font-medium text-slate-200">{t.etaM}m</td>
+                    <td className="py-3.5 text-right">
+                      <button
+                        onClick={() => openTaskOverride(t)}
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-slate-800 cursor-pointer"
+                      >
+                        {editingTaskId === t.id ? "Close" : "Override"}
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>

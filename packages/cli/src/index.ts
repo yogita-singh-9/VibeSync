@@ -60,7 +60,8 @@ Commands:
   mcp                                   Run the thin stdio MCP server (discord-agent-mcp)
   doctor                                Run cross-platform environment diagnostics
   init --guild <ID> --name <NAME> --handle <BOT> [--role LEAD|WORKER|TESTER|TEACHER]
-       [--repo-path <PATH>] [--repo-url <URL>] [--allow-bots id1,id2] [--allow-users id1,id2]
+       [--repo-path <PATH>] [--repo-url <URL>] [--sync-repo <URL>] [--sync-branch <BRANCH>]
+       [--allow-bots id1,id2] [--allow-users id1,id2]
                                         Provision 6 Discord channels and register room locally
   pause --guild <ID>                    Trigger PAUSE_ALL gate for a room
   resume --guild <ID>                   Resume a paused room
@@ -243,6 +244,8 @@ async function main() {
           selfRole: (argVal(args, "--role") ?? "WORKER") as RoleId,
           repoPath: argVal(args, "--repo-path"),
           repoUrl: argVal(args, "--repo-url"),
+          syncRepoUrl: argVal(args, "--sync-repo"),
+          syncBranch: argVal(args, "--sync-branch"),
           allowlistBots: listVal(args, "--allow-bots"),
           allowlistUsers: listVal(args, "--allow-users"),
           provisionChannels: !args.includes("--no-provision"),

@@ -1,41 +1,35 @@
 import { useCallback, useEffect, useState } from "react";
-import {
-  BookOpen,
-  Bug,
-  LayoutDashboard,
-  Layers,
-  Server,
-  Settings,
-  Wifi,
-  WifiOff,
-} from "lucide-react";
+import { Activity, Layers, Settings as SettingsIcon } from "lucide-react";
 import {
   apiFetch,
   captureTokenFromUrl,
   connectGuiWs,
   normalizeDaemonToken,
   setStoredToken,
+  type BotGuildSummary,
   type RoleTemplate,
   type RoomDashboard,
   type RoomRecord,
   type SetupStatus,
 } from "./lib/api";
-import { Dashboard } from "./pages/Dashboard";
-import { QaBoard } from "./pages/QaBoard";
-import { RoleTemplates } from "./pages/RoleTemplates";
-import { Rooms } from "./pages/Rooms";
+import { ActivityLearning } from "./pages/ActivityLearning";
+import { Settings } from "./pages/Settings";
 import { SetupWizard } from "./pages/SetupWizard";
-import { TeacherFeed } from "./pages/TeacherFeed";
+import { Workspace } from "./pages/Workspace";
 
-type Tab = "dashboard" | "rooms" | "qa" | "teacher" | "roles" | "setup";
+type Tab = "workspace" | "activity" | "settings";
 
 export function App() {
   const [token, setToken] = useState<string | null>(() => captureTokenFromUrl());
   const [tokenDraft, setTokenDraft] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
-  const [tab, setTab] = useState<Tab>("dashboard");
+  const [tab, setTab] = useState<Tab>("workspace");
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardDismissed, setWizardDismissed] = useState(false);
+
   const [rooms, setRooms] = useState<RoomRecord[]>([]);
+  const [guilds, setGuilds] = useState<BotGuildSummary[]>([]);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<RoomDashboard | null>(null);
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
@@ -44,14 +38,16 @@ export function App() {
 
   const loadGlobal = useCallback(async () => {
     if (!token) return;
-    const [rRes, sRes, tRes] = await Promise.all([
+    const [rRes, sRes, tRes, gRes] = await Promise.all([
       apiFetch<{ rooms: RoomRecord[] }>("/api/rooms"),
       apiFetch<SetupStatus>("/api/gui/setup/status"),
       apiFetch<{ templates: RoleTemplate[] }>("/api/gui/role-templates"),
+      apiFetch<{ guilds: BotGuildSummary[] }>("/api/setup/guilds").catch(() => ({ guilds: [] })),
     ]);
     setRooms(rRes.rooms);
     setSetupStatus(sRes);
     setTemplates(tRes.templates);
+    setGuilds(gRes.guilds);
     setActiveRoomId((prev) => prev ?? rRes.rooms[0]?.roomId ?? null);
   }, [token]);
 
@@ -77,7 +73,7 @@ export function App() {
     setAuthError(null);
     void loadGlobal()
       .catch((err) => {
-        const msg = err instanceof Error ? err.message : "Failed to reach local daemon";
+        const msg = err instanceof Error ? err.message : "Could not reach local AgentRoom service.";
         setAuthError(msg);
         setStoredToken(null);
         setToken(null);
@@ -105,11 +101,16 @@ export function App() {
     }, setWsOnline);
   }, [token, activeRoomId, loadGlobal, loadSnapshot]);
 
+  // First-launch onboarding: automatically show the 4-step wizard until bot + room exist
+  const needsOnboarding =
+    setupStatus !== null && !wizardDismissed && (!setupStatus.tokenConfigured || rooms.length === 0);
+  const showWizard = wizardOpen || needsOnboarding;
+
   if (!token) {
     const submitToken = () => {
       const t = normalizeDaemonToken(tokenDraft);
       if (!t) {
-        setAuthError("Please paste the daemon bearer token from daemon.json.");
+        setAuthError("Please paste your access key to open AgentRoom.");
         return;
       }
       setAuthError(null);
@@ -118,53 +119,38 @@ export function App() {
     };
 
     return (
-      <div className="min-h-screen w-full flex items-center justify-center bg-slate-950 p-6 lg:p-10">
+      <div className="min-h-screen w-full flex items-center justify-center bg-zinc-950 p-6">
         <form
           onSubmit={(e) => {
             e.preventDefault();
             submitToken();
           }}
-          className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900/90 p-8 shadow-2xl space-y-5"
+          className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900/80 p-8 shadow-2xl space-y-5"
         >
-          <div className="space-y-2">
-            <h1 className="text-2xl font-semibold tracking-tight text-white">
-              AgentRoom Local Control Plane
-            </h1>
-            <p className="text-sm leading-relaxed text-slate-400">
-              Open the URL printed by{" "}
-              <code className="rounded bg-slate-950 px-1.5 py-0.5 text-indigo-300 border border-slate-800">
-                agentroom gui
-              </code>
-              , or paste the loopback bearer token from{" "}
-              <code className="rounded bg-slate-950 px-1.5 py-0.5 text-slate-300 border border-slate-800">
-                ~/.agentroom/daemon.json
-              </code>
-              .
+          <div className="space-y-1.5">
+            <h1 className="text-xl font-semibold tracking-tight text-white">Welcome to VibeSync</h1>
+            <p className="text-sm text-zinc-400">
+              Open the desktop app or paste your local access key to continue.
             </p>
           </div>
           {authError && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-950/50 px-4 py-3 text-sm text-rose-200">
+            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-sm text-rose-200">
               {authError}
             </div>
           )}
-          <div className="space-y-2">
-            <label className="block text-sm font-medium text-slate-300">
-              Daemon Bearer Token
-            </label>
-            <input
-              type="password"
-              value={tokenDraft}
-              onChange={(e) => setTokenDraft(e.target.value)}
-              placeholder="Paste token from daemon.json"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm font-mono text-slate-100 placeholder:text-slate-500 transition focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-            />
-          </div>
+          <input
+            type="password"
+            value={tokenDraft}
+            onChange={(e) => setTokenDraft(e.target.value)}
+            placeholder="Local access key"
+            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus:outline-none"
+          />
           <button
             type="submit"
             disabled={connecting}
-            className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-400/50 disabled:opacity-50 cursor-pointer"
+            className="w-full rounded-lg bg-zinc-100 px-4 py-2.5 text-sm font-medium text-zinc-950 transition hover:bg-white disabled:opacity-50 cursor-pointer"
           >
-            {connecting ? "Connecting..." : "Connect to Local Daemon"}
+            {connecting ? "Opening..." : "Continue"}
           </button>
         </form>
       </div>
@@ -172,118 +158,134 @@ export function App() {
   }
 
   const navItems: Array<{ id: Tab; label: string; icon: React.ReactNode }> = [
-    { id: "dashboard", label: "Dashboard", icon: <LayoutDashboard className="h-5 w-5 shrink-0" /> },
-    { id: "rooms", label: "Rooms", icon: <Server className="h-5 w-5 shrink-0" /> },
-    { id: "qa", label: "QA & Bugs", icon: <Bug className="h-5 w-5 shrink-0" /> },
-    { id: "teacher", label: "Teacher Feed", icon: <BookOpen className="h-5 w-5 shrink-0" /> },
-    { id: "roles", label: "Role Templates", icon: <Layers className="h-5 w-5 shrink-0" /> },
-    { id: "setup", label: "Bot Setup", icon: <Settings className="h-5 w-5 shrink-0" /> },
+    { id: "workspace", label: "Workspace", icon: <Layers className="h-4 w-4 shrink-0" /> },
+    { id: "activity", label: "Activity & Learning", icon: <Activity className="h-4 w-4 shrink-0" /> },
+    { id: "settings", label: "Settings", icon: <SettingsIcon className="h-4 w-4 shrink-0" /> },
   ];
 
+  // Single accurate connection pill
+  const isConnected = wsOnline && (Boolean(setupStatus?.discordConnected) || Boolean(setupStatus?.mockMode));
+
   return (
-    <div className="min-h-screen w-full flex bg-slate-950 text-slate-100">
-      <aside className="w-64 shrink-0 border-r border-slate-800 bg-slate-950/95 flex flex-col sticky top-0 h-screen">
-        <div className="px-6 py-5 border-b border-slate-800">
-          <div className="text-xl font-semibold tracking-tight text-white">AgentRoom</div>
-          <div className="text-xs text-slate-400 mt-1.5 flex items-center gap-2">
-            {wsOnline ? (
-              <>
-                <Wifi className="h-4 w-4 text-emerald-400 shrink-0" />
-                <span>Live daemon connected</span>
-              </>
-            ) : (
-              <>
-                <WifiOff className="h-4 w-4 text-amber-400 shrink-0" />
-                <span>Reconnecting...</span>
-              </>
-            )}
+    <div className="min-h-screen w-full flex bg-zinc-950 text-zinc-100">
+      <aside className="w-60 shrink-0 border-r border-zinc-800/80 bg-zinc-950 flex flex-col sticky top-0 h-screen">
+        <div className="px-5 py-5 flex items-center gap-2.5">
+          <div className="h-6 w-6 rounded-md bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center text-[11px] font-bold text-white shrink-0">
+            V
           </div>
+          <span className="text-[15px] font-semibold tracking-tight text-white">VibeSync</span>
         </div>
 
         {rooms.length > 0 && (
-          <div className="px-4 py-4 border-b border-slate-800">
-            <label className="text-xs font-medium uppercase tracking-wider text-slate-400 block mb-2">
-              Active Room
-            </label>
+          <div className="px-3 pb-4">
             <select
               value={activeRoomId ?? ""}
-              onChange={(e) => setActiveRoomId(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 transition focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+              onChange={(e) => {
+                setActiveRoomId(e.target.value);
+                setWizardOpen(false);
+              }}
+              aria-label="Active project"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-sm font-medium text-zinc-100 transition hover:border-zinc-700 focus:border-zinc-600 focus:outline-none cursor-pointer"
             >
               {rooms.map((r) => (
                 <option key={r.roomId} value={r.roomId}>
-                  {r.name} ({r.selfRole})
+                  {r.name}
                 </option>
               ))}
             </select>
           </div>
         )}
 
-        <nav className="p-3 space-y-1.5 flex-1 overflow-y-auto">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              onClick={() => setTab(item.id)}
-              className={`w-full flex items-center gap-3 rounded-lg px-4 py-2.5 text-sm font-medium transition cursor-pointer ${
-                tab === item.id
-                  ? "bg-indigo-600/20 text-indigo-200 border border-indigo-500/40 shadow-sm"
-                  : "text-slate-300 hover:text-white hover:bg-slate-900 border border-transparent"
-              }`}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-            </button>
-          ))}
+        <nav className="px-3 space-y-1 flex-1 overflow-y-auto">
+          {navItems.map((item) => {
+            const active = !showWizard && tab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => {
+                  setWizardOpen(false);
+                  if (needsOnboarding) setWizardDismissed(true);
+                  setTab(item.id);
+                }}
+                className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition cursor-pointer ${
+                  active
+                    ? "bg-zinc-900 text-white"
+                    : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900/50"
+                }`}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
         </nav>
 
-        <div className="px-5 py-4 border-t border-slate-800 text-xs text-slate-400 flex items-center justify-between">
-          <span>Discord Gateway</span>
-          <span
-            className={`inline-flex items-center gap-1.5 font-medium ${
-              setupStatus?.discordConnected ? "text-emerald-400" : "text-amber-300"
-            }`}
-          >
+        {/* Single accurate connection pill in footer */}
+        <div className="px-4 py-4 border-t border-zinc-800/80">
+          <div className="inline-flex items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900/80 px-3 py-1 text-xs font-medium">
             <span
               className={`h-2 w-2 rounded-full ${
-                setupStatus?.discordConnected ? "bg-emerald-400" : "bg-amber-400"
+                isConnected ? "bg-emerald-400" : "bg-zinc-500"
               }`}
             />
-            {setupStatus?.discordConnected ? "Online" : "Mock / Offline"}
-          </span>
+            <span className={isConnected ? "text-zinc-200" : "text-zinc-400"}>
+              {isConnected ? "Connected" : "Offline"}
+            </span>
+          </div>
         </div>
       </aside>
 
-      <main className="flex-1 min-w-0 w-full overflow-y-auto p-6 lg:p-8">
-        <div className="w-full max-w-6xl mx-auto">
-          {tab === "dashboard" && (
-            <Dashboard
+      <main className="flex-1 min-w-0 w-full overflow-y-auto px-6 py-8 lg:px-10 lg:py-10">
+        <div className="w-full max-w-5xl mx-auto">
+          {showWizard ? (
+            <SetupWizard
+              status={setupStatus}
+              guilds={guilds}
+              onRefresh={loadGlobal}
+              onDone={(roomId) => {
+                if (roomId) setActiveRoomId(roomId);
+                setWizardOpen(false);
+                setWizardDismissed(true);
+                setTab("workspace");
+                void loadGlobal();
+              }}
+              onCancel={
+                rooms.length > 0
+                  ? () => {
+                      setWizardOpen(false);
+                      setWizardDismissed(true);
+                    }
+                  : undefined
+              }
+            />
+          ) : tab === "workspace" ? (
+            <Workspace
               snapshot={snapshot}
               templates={templates}
-              mockMode={Boolean(setupStatus?.mockMode)}
+              guilds={guilds}
+              setupStatus={setupStatus}
               onRefresh={() => {
                 void loadGlobal();
                 void loadSnapshot(activeRoomId);
               }}
+              onOpenSetup={() => setWizardOpen(true)}
             />
-          )}
-          {tab === "rooms" && (
-            <Rooms
+          ) : tab === "activity" ? (
+            <ActivityLearning snapshot={snapshot} setupStatus={setupStatus} />
+          ) : (
+            <Settings
               rooms={rooms}
+              guilds={guilds}
               activeRoomId={activeRoomId}
-              onSelect={(id) => {
+              setupStatus={setupStatus}
+              templates={templates}
+              onSelectRoom={(id) => {
                 setActiveRoomId(id);
-                setTab("dashboard");
+                setTab("workspace");
               }}
+              onOpenSetup={() => setWizardOpen(true)}
               onRefresh={() => void loadGlobal()}
             />
-          )}
-          {tab === "qa" && <QaBoard snapshot={snapshot} />}
-          {tab === "teacher" && <TeacherFeed snapshot={snapshot} />}
-          {tab === "roles" && (
-            <RoleTemplates templates={templates} onRefresh={() => void loadGlobal()} />
-          )}
-          {tab === "setup" && (
-            <SetupWizard status={setupStatus} onRefresh={() => void loadGlobal()} />
           )}
         </div>
       </main>

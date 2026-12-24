@@ -15,6 +15,8 @@ export function Rooms({ rooms, activeRoomId, onSelect, onRefresh }: Props) {
   const [handle, setHandle] = useState("dev1-bot");
   const [role, setRole] = useState("LEAD");
   const [repoPath, setRepoPath] = useState("");
+  const [syncRepoUrl, setSyncRepoUrl] = useState("");
+  const [syncBranch, setSyncBranch] = useState("agent-room-artifacts");
   const [allowBots, setAllowBots] = useState("");
   const [allowUsers, setAllowUsers] = useState("");
   const [creating, setCreating] = useState(false);
@@ -32,6 +34,8 @@ export function Rooms({ rooms, activeRoomId, onSelect, onRefresh }: Props) {
           selfBotHandle: handle.trim(),
           selfRole: role,
           repoPath: repoPath.trim() || undefined,
+          syncRepoUrl: syncRepoUrl.trim() || undefined,
+          syncBranch: syncBranch.trim() || undefined,
           allowlistBots: allowBots.split(",").map((s) => s.trim()).filter(Boolean),
           allowlistUsers: allowUsers.split(",").map((s) => s.trim()).filter(Boolean),
           provisionChannels: true,
@@ -112,12 +116,32 @@ export function Rooms({ rooms, activeRoomId, onSelect, onRefresh }: Props) {
           </div>
           <div className="space-y-1.5 md:col-span-2">
             <label className="block text-sm font-medium text-slate-300">
-              Local Git Repo Path <span className="text-slate-500 font-normal">(optional — enables ls-remote SHA check)</span>
+              Local Git Repo Path <span className="text-slate-500 font-normal">(optional — enables ls-remote SHA check &amp; artifact sync)</span>
             </label>
             <input
               value={repoPath}
               onChange={(e) => setRepoPath(e.target.value)}
               placeholder="e.g. C:\Users\you\projects\my-saas"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm font-mono text-slate-100 placeholder:text-slate-500 transition focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="block text-sm font-medium text-slate-300">
+              Room Sync Repo URL <span className="text-slate-500 font-normal">(optional — multi-file ARTIFACT_PUSH)</span>
+            </label>
+            <input
+              value={syncRepoUrl}
+              onChange={(e) => setSyncRepoUrl(e.target.value)}
+              placeholder="Leave blank to use origin orphan branch"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm font-mono text-slate-100 placeholder:text-slate-500 transition focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="block text-sm font-medium text-slate-300">Artifact Sync Branch</label>
+            <input
+              value={syncBranch}
+              onChange={(e) => setSyncBranch(e.target.value)}
+              placeholder="agent-room-artifacts"
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm font-mono text-slate-100 placeholder:text-slate-500 transition focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
             />
           </div>

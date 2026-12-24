@@ -11,6 +11,8 @@
   },
   "scripts": {
     "build": "npm run build -w @agentroom/schemas && npm run build -w @agentroom/daemon && npm run build -w @agentroom/mcp && npm run build -w @agentroom/gui && npm run build -w @agentroom/cli",
+    "desktop:dev": "npm run build && npm run dev -w @agentroom/desktop",
+    "desktop:dist": "npm run build && npm run dist -w @agentroom/desktop",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run build && node --test packages/schemas/dist/*.test.js packages/daemon/dist/*.test.js",
     "clean": "node -e \"const fs=require('fs'); for (const p of ['packages/schemas/dist','packages/daemon/dist','packages/mcp/dist','packages/gui/dist','packages/cli/dist']) fs.rmSync(p,{recursive:true,force:true});\""

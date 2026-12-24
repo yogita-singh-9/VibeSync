@@ -14,6 +14,8 @@ import {
   MCP_TOOL_NAMES,
   PostTeacherNoteInputSchema,
   PublishContractInputSchema,
+  PullArtifactInputSchema,
+  PushArtifactInputSchema,
   ReportBugInputSchema,
   RequestDependencyInputSchema,
   ResolveDepRequestInputSchema,
@@ -29,9 +31,11 @@ import { z } from "zod";
 import type { DaemonDatabase } from "../db/client.js";
 import type { RoomTransport } from "../discord/client.js";
 import { buildOAuth2InviteUrl } from "../discord/oauth.js";
-import { runPreflightCheck } from "../discord/preflight.js";
+import { fetchBotGuilds, runPreflightCheck } from "../discord/preflight.js";
 import { checkAndRecordOutboundTurn } from "../engine/anti-loop.js";
 import { syncAgentRuleFiles } from "../engine/agent-rules.js";
+import { DEFAULT_SYNC_BRANCH, pullArtifactFromSyncRepo, pushArtifactsToSyncRepo } from "../engine/artifacts.js";
+import { connectEditorMcp, detectEditors, type EditorId } from "../engine/editors.js";
 import { verifyRemoteBranchSha } from "../engine/git-check.js";
 import { acquireLocks, checkLockConflicts } from "../engine/locks.js";
 import { computeTieBreakerHash, resolveRoleNegotiation } from "../engine/negotiation.js";
@@ -57,6 +61,8 @@ const InitRoomBodySchema = z.object({
   name: z.string().min(1).max(80),
   repoUrl: z.string().url().optional(),
   repoPath: z.string().min(1).max(400).optional(),
+  syncRepoUrl: z.string().url().optional(),
+  syncBranch: z.string().min(1).max(80).optional(),
   selfBotHandle: z.string().regex(/^[a-z0-9._-]{2,32}$/).default("local-bot"),
   selfRole: RoleIdSchema.default("WORKER"),
   allowlistBots: z.array(GuildIdSchema).default([]),
@@ -69,6 +75,8 @@ const UpdateRoomBodySchema = z.object({
   name: z.string().min(1).max(80).optional(),
   repoUrl: z.string().url().nullable().optional(),
   repoPath: z.string().max(400).nullable().optional(),
+  syncRepoUrl: z.string().url().nullable().optional(),
+  syncBranch: z.string().min(1).max(80).nullable().optional(),
   selfRole: RoleIdSchema.optional(),
   selfBotHandle: z.string().regex(/^[a-z0-9._-]{2,32}$/).optional(),
   leadBotId: GuildIdSchema.nullable().optional(),
@@ -213,6 +221,8 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       name: body.name,
       repoUrl: body.repoUrl ?? null,
       repoPath: body.repoPath ?? null,
+      syncRepoUrl: body.syncRepoUrl ?? null,
+      syncBranch: body.syncBranch ?? null,
       selfBotId: transport.botId,
       selfBotHandle: body.selfBotHandle,
       selfRole: body.selfRole,
@@ -263,12 +273,28 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       name: d.name ?? existing.name,
       repoUrl: d.repoUrl !== undefined ? d.repoUrl : existing.repoUrl,
       repoPath: d.repoPath !== undefined ? d.repoPath : existing.repoPath,
+      syncRepoUrl: d.syncRepoUrl !== undefined ? d.syncRepoUrl : existing.syncRepoUrl,
+      syncBranch: d.syncBranch !== undefined ? d.syncBranch : existing.syncBranch,
       selfRole: d.selfRole ?? existing.selfRole,
       selfBotHandle: d.selfBotHandle ?? existing.selfBotHandle,
       leadBotId: d.leadBotId !== undefined ? d.leadBotId : existing.leadBotId,
       allowlistBots: d.allowlistBots ?? existing.allowlistBots,
       allowlistUsers: d.allowlistUsers ?? existing.allowlistUsers,
     });
+    if (d.leadBotId !== undefined && d.leadBotId !== existing.leadBotId) {
+      try {
+        await publishWire(roomId, "tasks", {
+          v: 1,
+          op: "LOCK_EVENT",
+          act: "LEAD_TRANSFER",
+          own: d.leadBotId ?? room.selfBotHandle,
+          from: room.selfBotHandle,
+          ts: nowSec(),
+        });
+      } catch {
+        // Non-fatal if Discord send fails during local Lead transfer
+      }
+    }
     hub.broadcast({ type: "ROOM_UPDATED", roomId });
     return { ok: true, room };
   });
@@ -287,7 +313,21 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
 
     const ts = nowSec();
     const ch = body.data.target === "MANIFEST" ? "manifest" : "contracts";
-    const msgId = `hitl-gui-${ts}-${crypto.randomBytes(3).toString("hex")}`;
+    const gatePayload: WireMessage = {
+      v: 1,
+      op: "GATE_EVENT",
+      gate_id: body.data.gateId,
+      target: body.data.target,
+      st: "APPROVED",
+      ts,
+    };
+    let msgId = `hitl-gui-${ts}-${crypto.randomBytes(3).toString("hex")}`;
+    try {
+      const sent = await transport.sendWire(existing, ch, gatePayload, false);
+      msgId = sent.msgId;
+    } catch {
+      // Still record locally even if Discord is temporarily unreachable
+    }
     db.recordMessage({
       roomId,
       msgId,
@@ -298,14 +338,7 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       threadKey: body.data.gateId,
       ts,
       suppressed: false,
-      payloadJson: JSON.stringify({
-        v: 1,
-        op: "GATE_EVENT",
-        gate_id: body.data.gateId,
-        target: body.data.target,
-        st: "APPROVED",
-        ts,
-      }),
+      payloadJson: JSON.stringify(gatePayload),
       pinned: false,
     });
     if (body.data.target === "MANIFEST") {
@@ -317,9 +350,87 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
 
   app.post("/api/gui/rooms/:roomId/locks/:taskId/revoke", async (req, reply) => {
     const { roomId, taskId } = req.params as { roomId: string; taskId: string };
+    const room = db.getRoom(roomId);
     const removed = db.revokeTaskLocks(roomId, taskId);
+    if (room && removed > 0) {
+      try {
+        await publishWire(roomId, "tasks", {
+          v: 1,
+          op: "LOCK_EVENT",
+          act: "REVOKE",
+          t: taskId,
+          own: room.selfBotHandle,
+          from: room.selfBotHandle,
+          ts: nowSec(),
+        });
+      } catch {
+        // Non-fatal if offline
+      }
+    }
     hub.broadcast({ type: "ROOM_UPDATED", roomId });
     return { ok: true, roomId, taskId, removed };
+  });
+
+  // Manual task override from GUI (human operator)
+  app.patch("/api/gui/rooms/:roomId/tasks/:taskId", async (req, reply) => {
+    const { roomId, taskId } = req.params as { roomId: string; taskId: string };
+    const room = db.getRoom(roomId);
+    if (!room) return reply.code(404).send(err("ROOM_NOT_FOUND", `Room ${roomId} not found`));
+    const body = z
+      .object({
+        st: z.enum(["IN_PROGRESS", "BLOCKED", "READY_FOR_QA", "QA_ACTIVE", "CHANGES_REQ", "MERGED"]).optional(),
+        own: z.string().regex(/^[a-z0-9._-]{2,32}$/).optional(),
+        etaM: z.number().int().min(0).max(2880).optional(),
+        note: z.string().max(120).optional(),
+        releaseLocks: z.boolean().optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!body.success) {
+      return reply.code(400).send(err("SCHEMA_INVALID", body.error.issues[0]?.message ?? "Invalid task override"));
+    }
+    const existingTaskMsg = db.getMessagesByOp(roomId, "TASK_ASSIGN").reverse().find((m) => {
+      try {
+        return (JSON.parse(m.payloadJson) as { id?: string }).id === taskId;
+      } catch {
+        return false;
+      }
+    });
+    if (!existingTaskMsg) {
+      return reply.code(404).send(err("SCHEMA_INVALID", `Task ${taskId} not found in room ${roomId}`));
+    }
+    const baseTask = JSON.parse(existingTaskMsg.payloadJson) as Record<string, unknown>;
+    if (body.data.own) {
+      const reassigned: WireMessage = {
+        ...(baseTask as unknown as Extract<WireMessage, { op: "TASK_ASSIGN" }>),
+        own: body.data.own,
+        br: `agent/${body.data.own}/${taskId}`,
+        eta_m: body.data.etaM ?? Number(baseTask.eta_m ?? 30),
+        op: "TASK_ASSIGN",
+        from: room.selfBotHandle,
+        ts: nowSec(),
+      };
+      await publishWire(roomId, "tasks", reassigned);
+      db.revokeTaskLocks(roomId, taskId);
+      acquireLocks(db, roomId, taskId, body.data.own, reassigned.locks, reassigned.ttl_s);
+    }
+    if (body.data.st || body.data.etaM !== undefined || body.data.note) {
+      const update: WireMessage = {
+        v: 1,
+        op: "PROGRESS_UPDATE",
+        id: taskId,
+        st: body.data.st ?? "IN_PROGRESS",
+        ...(body.data.etaM !== undefined ? { eta_m: body.data.etaM } : {}),
+        ...(body.data.note ? { blk: body.data.note } : {}),
+        from: room.selfBotHandle,
+        ts: nowSec(),
+      };
+      await publishWire(roomId, "tasks", update);
+    }
+    if (body.data.releaseLocks || body.data.st === "MERGED") {
+      db.revokeTaskLocks(roomId, taskId);
+    }
+    hub.broadcast({ type: "ROOM_UPDATED", roomId });
+    return { ok: true, roomId, taskId };
   });
 
   app.post("/api/gui/rooms/:roomId/demo-simulate", async (req, reply) => {
@@ -603,9 +714,34 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     return { ok: true, prompts: buildWorkflowPrompts({ roomId, repoUrl, testCmd }) };
   });
 
+  let cachedBotMeta: {
+    botId?: string;
+    clientId?: string;
+    botName?: string;
+    botAvatarUrl?: string;
+    messageContentIntent?: boolean;
+  } | null = null;
+
   app.get("/api/gui/setup/status", async () => {
     const token = opts.getBotToken ? await opts.getBotToken() : null;
     const mcpEntry = opts.mcpEntryPath ?? resolveDefaultMcpEntry();
+    if (token && !cachedBotMeta && !transport.isMock) {
+      try {
+        const rep = await runPreflightCheck(token);
+        if (rep.tokenValid) {
+          cachedBotMeta = {
+            botId: rep.botId,
+            clientId: rep.clientId,
+            botName: rep.botName,
+            botAvatarUrl: rep.botAvatarUrl,
+            messageContentIntent: rep.messageContentIntent,
+          };
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+    if (!token) cachedBotMeta = null;
     return {
       ok: true,
       version: DAEMON_VERSION,
@@ -613,11 +749,16 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       secretBackend: opts.secretBackend ?? "encrypted-file",
       discordConnected: transport.connected,
       mockMode: Boolean(transport.isMock),
-      botId: transport.botId,
+      botId: cachedBotMeta?.botId ?? transport.botId,
+      clientId: cachedBotMeta?.clientId ?? cachedBotMeta?.botId ?? transport.botId,
+      botName: cachedBotMeta?.botName ?? null,
+      botAvatarUrl: cachedBotMeta?.botAvatarUrl ?? null,
+      messageContentIntent: cachedBotMeta?.messageContentIntent ?? null,
       mcpConfigs: {
         claude: { mcpServers: { "discord-agent-mcp": { command: "node", args: [mcpEntry] } } },
         cursor: { mcpServers: { "discord-agent-mcp": { command: "node", args: [mcpEntry] } } },
         zed: { context_servers: { "discord-agent-mcp": { command: { path: "node", args: [mcpEntry] } } } },
+        antigravity: { mcpServers: { "discord-agent-mcp": { command: "node", args: [mcpEntry] } } },
       },
     };
   });
@@ -627,8 +768,75 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", "Invalid token payload"));
     if (!opts.setBotToken) return reply.code(501).send(err("INTERNAL_ERROR", "Secret writer unavailable"));
     await opts.setBotToken(parsed.data.token);
+    cachedBotMeta = null;
     hub.broadcast({ type: "SETUP_UPDATED" });
     return { ok: true, configured: Boolean(parsed.data.token), secretBackend: opts.secretBackend ?? "encrypted-file" };
+  });
+
+  app.post("/api/setup/validate-token", async (req, reply) => {
+    const parsed = z
+      .object({
+        token: z.string().min(10).max(200).optional(),
+        save: z.boolean().default(false),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send(err("SCHEMA_INVALID", "That doesn't look like a valid Discord bot token."));
+    }
+    const candidate = parsed.data.token?.trim() || (opts.getBotToken ? await opts.getBotToken() : null);
+    if (!candidate) {
+      return reply.code(400).send({ ok: false, code: "SCHEMA_INVALID", msg: "Please paste your Discord bot token first." });
+    }
+    const report = await runPreflightCheck(candidate);
+    if (!report.tokenValid) {
+      return reply.code(400).send({
+        ok: false,
+        code: "SCHEMA_INVALID",
+        msg: "Discord rejected that token. Make sure you copied the full Bot Token (not the Public Key or Client Secret).",
+        report,
+      });
+    }
+    if (parsed.data.save && opts.setBotToken) {
+      await opts.setBotToken(candidate);
+      cachedBotMeta = {
+        botId: report.botId,
+        clientId: report.clientId,
+        botName: report.botName,
+        botAvatarUrl: report.botAvatarUrl,
+        messageContentIntent: report.messageContentIntent,
+      };
+      hub.broadcast({ type: "SETUP_UPDATED" });
+    }
+    return { ok: true, report };
+  });
+
+  app.get("/api/setup/guilds", async (_req, reply) => {
+    const token = opts.getBotToken ? await opts.getBotToken() : null;
+    if (!token) return { ok: true, guilds: [] };
+    try {
+      const guilds = await fetchBotGuilds(token);
+      return { ok: true, guilds };
+    } catch (e) {
+      return reply.code(502).send(err("INTERNAL_ERROR", e instanceof Error ? e.message : "Could not load Discord servers"));
+    }
+  });
+
+  app.get("/api/setup/editors", async () => {
+    return { ok: true, editors: detectEditors() };
+  });
+
+  app.post("/api/setup/editors/connect", async (req, reply) => {
+    const parsed = z
+      .object({ editor: z.enum(["claude", "cursor", "zed", "antigravity"]) })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", "Unknown editor"));
+    try {
+      const mcpEntry = opts.mcpEntryPath ?? resolveDefaultMcpEntry();
+      const res = connectEditorMcp(parsed.data.editor as EditorId, mcpEntry);
+      return { ok: true, editor: parsed.data.editor, ...res };
+    } catch (e) {
+      return reply.code(500).send(err("INTERNAL_ERROR", e instanceof Error ? e.message : "Failed to update editor config"));
+    }
   });
 
   app.get("/api/gui/role-templates", async () => ({
@@ -679,9 +887,61 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     return db.getRoom(roomId);
   }
 
-  function checkPausedAndTurn(room: ReturnType<typeof requireRoom>, threadKey: string) {
+  function checkCustomRoleTool(room: NonNullable<ReturnType<typeof requireRoom>>, toolName: (typeof MCP_TOOL_NAMES)[number]): ToolErr | null {
+    if (!room.selfRole.startsWith("CUSTOM:")) return null;
+    const tpl = db.getRoleTemplate(room.selfRole);
+    if (!tpl || !tpl.allowedTools || tpl.allowedTools.length === 0) return null;
+    if (!tpl.allowedTools.includes(toolName)) {
+      return err("UNAUTHORIZED_ROLE", `Custom role ${room.selfRole} is not allowed to call ${toolName}`);
+    }
+    return null;
+  }
+
+  function checkHitlGateForTask(room: NonNullable<ReturnType<typeof requireRoom>>, cRefs: string[]): ToolErr | null {
+    const gates = db.getMessagesByOp(room.roomId, "GATE_EVENT").map((m) => ({
+      ts: m.ts,
+      data: JSON.parse(m.payloadJson) as { target?: string; st?: string },
+    }));
+    const latestManifestRow = db.getMessagesByOp(room.roomId, "MANIFEST_UPDATE").at(-1);
+    if (latestManifestRow) {
+      const m = JSON.parse(latestManifestRow.payloadJson) as { status?: string };
+      const manifestApproved = gates.some((g) => g.data.target === "MANIFEST" && g.data.st === "APPROVED" && g.ts >= latestManifestRow.ts);
+      if (m.status === "DRAFT" && !manifestApproved && room.phase !== "LOCKED") {
+        return err("GATE_LOCKED", "Project manifest is DRAFT and awaiting human HITL approval.");
+      }
+    }
+    if (cRefs.length > 0) {
+      const contractRows = db.getMessagesByOp(room.roomId, "CONTRACT_UPDATE");
+      const latestById = new Map<string, { ts: number; status?: string }>();
+      for (const row of contractRows) {
+        const c = JSON.parse(row.payloadJson) as { id: string; status?: string };
+        latestById.set(c.id, { ts: row.ts, status: c.status });
+      }
+      for (const ref of cRefs) {
+        const cid = ref.split("@")[0] ?? ref;
+        const c = latestById.get(cid);
+        if (c && c.status === "PROPOSED") {
+          const approved = gates.some((g) => g.data.target === "CONTRACT" && g.data.st === "APPROVED" && g.ts >= c.ts);
+          if (!approved) {
+            return err("GATE_LOCKED", `Contract ${cid} is PROPOSED and awaiting human HITL approval.`);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function checkPausedAndTurn(
+    room: ReturnType<typeof requireRoom>,
+    threadKey: string,
+    toolName?: (typeof MCP_TOOL_NAMES)[number]
+  ) {
     if (!room) return err("ROOM_NOT_FOUND", "Room not registered locally. Run agentroom init.");
     if (room.paused) return err("PAUSED", "Room is paused by human operator (PAUSE_ALL).");
+    if (toolName) {
+      const roleErr = checkCustomRoleTool(room, toolName);
+      if (roleErr) return roleErr;
+    }
     const turn = checkAndRecordOutboundTurn(db, room.roomId, threadKey, room.selfBotId ?? room.selfBotHandle);
     if (!turn.allowed) {
       return err("LOOP_CAP_HIT", `Anti-loop cap reached on ${threadKey}. Await human reset.`);
@@ -716,13 +976,20 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     return sent;
   }
 
-  // --- 13 MCP Tool Endpoints ---
+  // --- 15 MCP Tool Endpoints ---
 
   app.post("/api/mcp/bootstrap_room", async (req, reply) => {
     const parsed = BootstrapRoomInputSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", parsed.error.issues[0]?.message ?? "Invalid input"));
     const room = requireRoom(parsed.data.room);
     if (!room) return reply.code(404).send(err("ROOM_NOT_FOUND", `Room ${parsed.data.room} not found`));
+    const roleErr = checkCustomRoleTool(room, "bootstrap_room");
+    if (roleErr) return reply.code(403).send(roleErr);
+    try {
+      await transport.backfillRoom(room);
+    } catch {
+      // Non-fatal: still return local SQLite snapshot
+    }
     syncAgentRuleFiles({
       roomId: room.roomId,
       roomName: room.name,
@@ -738,6 +1005,8 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", parsed.error.issues[0]?.message ?? "Invalid input"));
     const room = requireRoom(parsed.data.room);
     if (!room) return reply.code(404).send(err("ROOM_NOT_FOUND", `Room ${parsed.data.room} not found`));
+    const roleErr = checkCustomRoleTool(room, "get_updates");
+    if (roleErr) return reply.code(403).send(roleErr);
     return fetchUnreadDeltas({
       db,
       room,
@@ -751,8 +1020,8 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     const parsed = SubmitRoleBidInputSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", parsed.error.issues[0]?.message ?? "Invalid input"));
     const room = requireRoom(parsed.data.room);
-    const guard = checkPausedAndTurn(room, "role-negotiation");
-    if (guard) return reply.code(409).send(guard);
+    const guard = checkPausedAndTurn(room, "role-negotiation", "submit_role_bid");
+    if (guard) return reply.code(guard.code === "UNAUTHORIZED_ROLE" ? 403 : 409).send(guard);
 
     const botId = room!.selfBotId ?? room!.selfBotHandle;
     const hash = computeTieBreakerHash(room!.roomId, botId);
@@ -824,8 +1093,11 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     const parsed = PublishContractInputSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", parsed.error.issues[0]?.message ?? "Invalid input"));
     const room = requireRoom(parsed.data.room);
-    const guard = checkPausedAndTurn(room, `contract:${parsed.data.contract.id}`);
-    if (guard) return reply.code(409).send(guard);
+    const guard = checkPausedAndTurn(room, `contract:${parsed.data.contract.id}`, "publish_contract");
+    if (guard) return reply.code(guard.code === "UNAUTHORIZED_ROLE" ? 403 : 409).send(guard);
+    if (room!.selfRole !== "LEAD" && !room!.selfRole.startsWith("CUSTOM:")) {
+      return reply.code(403).send(err("UNAUTHORIZED_ROLE", "Only LEAD (or authorized CUSTOM role) can publish contracts"));
+    }
 
     const payload: WireMessage = {
       ...parsed.data.contract,
@@ -849,9 +1121,12 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     const parsed = AssignTaskInputSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", parsed.error.issues[0]?.message ?? "Invalid input"));
     const room = requireRoom(parsed.data.room);
-    const guard = checkPausedAndTurn(room, parsed.data.task.id);
-    if (guard) return reply.code(409).send(guard);
+    const guard = checkPausedAndTurn(room, parsed.data.task.id, "assign_task");
+    if (guard) return reply.code(guard.code === "UNAUTHORIZED_ROLE" ? 403 : 409).send(guard);
     if (room!.selfRole !== "LEAD") return reply.code(403).send(err("UNAUTHORIZED_ROLE", "Only LEAD can assign tasks"));
+
+    const gateErr = checkHitlGateForTask(room!, parsed.data.task.c_refs ?? []);
+    if (gateErr) return reply.code(409).send(gateErr);
 
     const lockCheck = checkLockConflicts(db, room!.roomId, parsed.data.task.id, parsed.data.task.locks);
     if (!lockCheck.ok) {
@@ -991,14 +1266,45 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", parsed.error.issues[0]?.message ?? "Invalid input"));
     const room = requireRoom(parsed.data.room);
     if (!room) return reply.code(404).send(err("ROOM_NOT_FOUND", `Room ${parsed.data.room} not found`));
+    const roleErr = checkCustomRoleTool(room, "heartbeat_lock");
+    if (roleErr) return reply.code(403).send(roleErr);
 
     if (parsed.data.revoke) {
       if (room.selfRole !== "LEAD") return reply.code(403).send(err("UNAUTHORIZED_ROLE", "Only LEAD can revoke locks"));
       db.revokeTaskLocks(room.roomId, parsed.data.task_id);
+      const exp = nowSec();
+      try {
+        await publishWire(room.roomId, "tasks", {
+          v: 1,
+          op: "LOCK_EVENT",
+          act: "REVOKE",
+          t: parsed.data.task_id,
+          own: room.selfBotHandle,
+          exp,
+          from: room.selfBotHandle,
+          ts: exp,
+        });
+      } catch {
+        // Non-fatal if offline
+      }
       hub.broadcast({ type: "ROOM_UPDATED", roomId: room.roomId });
-      return { ok: true, task_id: parsed.data.task_id, exp: nowSec(), revoked: true };
+      return { ok: true, task_id: parsed.data.task_id, exp, revoked: true };
     }
     const exp = db.renewTaskLocks(room.roomId, parsed.data.task_id, parsed.data.ttl_s);
+    try {
+      await publishWire(room.roomId, "tasks", {
+        v: 1,
+        op: "LOCK_EVENT",
+        act: "HEARTBEAT",
+        t: parsed.data.task_id,
+        own: room.selfBotHandle,
+        exp,
+        from: room.selfBotHandle,
+        ts: nowSec(),
+      });
+    } catch {
+      // Non-fatal if offline
+    }
     hub.broadcast({ type: "ROOM_UPDATED", roomId: room.roomId });
     return { ok: true, task_id: parsed.data.task_id, exp, revoked: false };
   });
@@ -1009,6 +1315,8 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     const room = requireRoom(parsed.data.room);
     if (!room) return reply.code(404).send(err("ROOM_NOT_FOUND", `Room ${parsed.data.room} not found`));
     if (room.paused) return reply.code(409).send(err("PAUSED", "Room is paused (PAUSE_ALL)."));
+    const roleErr = checkCustomRoleTool(room, "post_teacher_note");
+    if (roleErr) return reply.code(403).send(roleErr);
 
     const sent = await transport.sendMarkdown(room, "teacher", {
       title: parsed.data.title,
@@ -1028,6 +1336,109 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     });
     hub.broadcast({ type: "TEACHER_NOTE", roomId: room.roomId });
     return { ok: true, op: "TEACHER_NOTE", mid: sent.msgId, att: sent.attached, gate: "NONE" };
+  });
+
+  app.post("/api/mcp/push_artifact", async (req, reply) => {
+    const parsed = PushArtifactInputSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", parsed.error.issues[0]?.message ?? "Invalid input"));
+    const room = requireRoom(parsed.data.room);
+    const guard = checkPausedAndTurn(room, `artifact:${parsed.data.topic}`, "push_artifact");
+    if (guard) return reply.code(guard.code === "UNAUTHORIZED_ROLE" ? 403 : 409).send(guard);
+    if (!room!.repoPath) {
+      return reply.code(400).send(err("SCHEMA_INVALID", "Room repoPath must be configured before pushing artifacts."));
+    }
+    try {
+      const pushed = await pushArtifactsToSyncRepo({
+        repoPath: room!.repoPath,
+        syncRepoUrl: room!.syncRepoUrl,
+        branch: room!.syncBranch ?? DEFAULT_SYNC_BRANCH,
+        botHandle: room!.selfBotHandle,
+        topic: parsed.data.topic,
+        sourcePaths: parsed.data.source_paths,
+        summary: parsed.data.summary,
+      });
+      const existingCount = db.getMessagesByOp(room!.roomId, "ARTIFACT_PUSH").length;
+      const artId = parsed.data.id ?? `ART-${String(existingCount + 1).padStart(2, "0")}`;
+      const payload: WireMessage = {
+        v: 1,
+        op: "ARTIFACT_PUSH",
+        id: artId,
+        topic: parsed.data.topic,
+        repo: pushed.repo,
+        branch: pushed.branch,
+        path: pushed.path,
+        sha: pushed.sha,
+        files: pushed.files,
+        ...(parsed.data.summary ? { sum: parsed.data.summary } : {}),
+        from: room!.selfBotHandle,
+        ts: nowSec(),
+      };
+      const sent = await publishWire(room!.roomId, parsed.data.channel, payload);
+      return {
+        ok: true,
+        op: "ARTIFACT_PUSH",
+        id: artId,
+        mid: sent.msgId,
+        att: sent.attached,
+        repo: pushed.repo,
+        branch: pushed.branch,
+        path: pushed.path,
+        sha: pushed.sha,
+        files: pushed.files,
+      };
+    } catch (e) {
+      return reply.code(500).send(err("INTERNAL_ERROR", e instanceof Error ? e.message : "Failed to push artifact"));
+    }
+  });
+
+  app.post("/api/mcp/pull_artifact", async (req, reply) => {
+    const parsed = PullArtifactInputSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send(err("SCHEMA_INVALID", parsed.error.issues[0]?.message ?? "Invalid input"));
+    const room = requireRoom(parsed.data.room);
+    if (!room) return reply.code(404).send(err("ROOM_NOT_FOUND", `Room ${parsed.data.room} not found`));
+    const roleErr = checkCustomRoleTool(room, "pull_artifact");
+    if (roleErr) return reply.code(403).send(roleErr);
+    if (!room.repoPath) {
+      return reply.code(400).send(err("SCHEMA_INVALID", "Room repoPath must be configured before pulling artifacts."));
+    }
+
+    let repo = parsed.data.repo;
+    let branch = parsed.data.branch ?? room.syncBranch ?? DEFAULT_SYNC_BRANCH;
+    let artifactPath = parsed.data.path;
+    let sha = parsed.data.sha;
+
+    if (parsed.data.artifact_id) {
+      const match = db
+        .getMessagesByOp(room.roomId, "ARTIFACT_PUSH")
+        .reverse()
+        .find((m) => (JSON.parse(m.payloadJson) as { id?: string }).id === parsed.data.artifact_id);
+      if (!match) {
+        return reply.code(404).send(err("SCHEMA_INVALID", `Artifact ${parsed.data.artifact_id} not found`));
+      }
+      const data = JSON.parse(match.payloadJson) as { repo: string; branch: string; path: string; sha: string };
+      repo = repo ?? data.repo;
+      branch = parsed.data.branch ?? data.branch;
+      artifactPath = artifactPath ?? data.path;
+      sha = sha ?? data.sha;
+    }
+
+    if (!repo || !artifactPath) {
+      return reply.code(400).send(err("SCHEMA_INVALID", "Provide artifact_id or both repo and path."));
+    }
+
+    try {
+      const pulled = await pullArtifactFromSyncRepo({
+        repoPath: room.repoPath,
+        repo,
+        branch,
+        artifactPath,
+        sha,
+        destDir: parsed.data.dest_dir,
+      });
+      return { ok: true, ...pulled };
+    } catch (e) {
+      return reply.code(500).send(err("INTERNAL_ERROR", e instanceof Error ? e.message : "Failed to pull artifact"));
+    }
   });
 
   // SPA fallback for React Router / direct navigation

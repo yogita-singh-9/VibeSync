@@ -78,7 +78,7 @@ export function syncAgentRuleFiles(ctx: AgentRulesContext): string[] {
     }
     const block = renderVibeSyncRulesBlock(ctx);
     const updated: string[] = [];
-    for (const filename of ["GEMINI.md", ".cursorrules"]) {
+    for (const filename of ["GEMINI.md", ".cursorrules", "CLAUDE.md", "AGENTS.md"]) {
       const target = path.join(resolved, filename);
       if (upsertMarkedFile(target, block)) {
         updated.push(target);

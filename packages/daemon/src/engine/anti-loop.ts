@@ -16,17 +16,19 @@ export function evaluateInboundMessage(params: {
   authorId: string;
   authorIsBot: boolean;
   rawValue: unknown;
+  allowSelf?: boolean;
 }): IngestDecision {
-  const { room, authorId, authorIsBot, rawValue } = params;
+  const { room, authorId, authorIsBot, rawValue, allowSelf } = params;
 
-  // Never ingest own bot messages
-  if (room.selfBotId && authorId === room.selfBotId) {
+  // Never ingest own bot messages during live listening (backfill may pass allowSelf=true)
+  if (!allowSelf && room.selfBotId && authorId === room.selfBotId) {
     return { accept: false, reason: "SELF_MESSAGE" };
   }
 
-  // Strictly enforce allowlist
+  // Strictly enforce allowlist (always allow own bot id when allowSelf=true)
   if (authorIsBot) {
-    if (!room.allowlistBots.includes(authorId)) {
+    const isSelf = Boolean(allowSelf && room.selfBotId && authorId === room.selfBotId);
+    if (!isSelf && !room.allowlistBots.includes(authorId)) {
       return { accept: false, reason: "BOT_NOT_ALLOWLISTED" };
     }
   } else {

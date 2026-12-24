@@ -1,276 +1,718 @@
-import { useState } from "react";
-import { CheckCircle2, Copy, ExternalLink, KeyRound, ShieldCheck, XCircle } from "lucide-react";
-import { apiFetch, type PreflightReport, type SetupStatus } from "../lib/api";
+import { useEffect, useState } from "react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  Loader2,
+  RefreshCw,
+  Server,
+  Sparkles,
+} from "lucide-react";
+import {
+  apiFetch,
+  type BotGuildSummary,
+  type EditorInfo,
+  type PreflightReport,
+  type RoomRecord,
+  type SetupStatus,
+} from "../lib/api";
+import { avatarInitials } from "../lib/format";
 
 interface Props {
   status: SetupStatus | null;
-  onRefresh: () => void;
+  guilds: BotGuildSummary[];
+  onRefresh: () => Promise<void>;
+  onDone: (roomId?: string) => void;
+  onCancel?: () => void;
 }
 
-export function SetupWizard({ status, onRefresh }: Props) {
+const STEPS = [
+  { id: 1, label: "Connect Bot" },
+  { id: 2, label: "Pick Server" },
+  { id: 3, label: "Create Room" },
+  { id: 4, label: "Connect Editor" },
+] as const;
+
+export function SetupWizard({ status, guilds: initialGuilds, onRefresh, onDone, onCancel }: Props) {
+  const [step, setStep] = useState<number>(() => (status?.tokenConfigured ? 2 : 1));
+
+  // Step 1: Bot token auto-validation
   const [tokenInput, setTokenInput] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [clientId, setClientId] = useState("");
-  const [guildId, setGuildId] = useState("");
-  const [preset, setPreset] = useState<"lead" | "no_manage_roles" | "worker">("lead");
+  const [validating, setValidating] = useState(false);
+  const [botReport, setBotReport] = useState<PreflightReport | null>(null);
+  const [tokenError, setTokenError] = useState<string | null>(null);
+
+  // Step 2: Servers & 1-click invite
+  const [guilds, setGuilds] = useState<BotGuildSummary[]>(initialGuilds);
+  const [loadingGuilds, setLoadingGuilds] = useState(false);
   const [inviteUrl, setInviteUrl] = useState<string | null>(null);
-  const [preflight, setPreflight] = useState<PreflightReport | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [mcpTab, setMcpTab] = useState<"claude" | "cursor" | "zed">("claude");
-  const [copied, setCopied] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [selectedGuild, setSelectedGuild] = useState<BotGuildSummary | null>(
+    initialGuilds[0] ?? null
+  );
 
-  const saveToken = async () => {
-    setError(null);
-    setSaving(true);
+  // Step 3: Create / join room
+  const [projectName, setProjectName] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [repoPath, setRepoPath] = useState("");
+  const [syncRepoUrl, setSyncRepoUrl] = useState("");
+  const [syncBranch, setSyncBranch] = useState("agent-room-artifacts");
+  const [allowBots, setAllowBots] = useState("");
+  const [allowUsers, setAllowUsers] = useState("");
+  const [creatingRoom, setCreatingRoom] = useState(false);
+  const [createdRoomId, setCreatedRoomId] = useState<string | null>(null);
+  const [roomError, setRoomError] = useState<string | null>(null);
+
+  // Step 4: Editor auto-detect & 1-click connect
+  const [editors, setEditors] = useState<EditorInfo[]>([]);
+  const [connectingEditor, setConnectingEditor] = useState<string | null>(null);
+  const [editorMessage, setEditorMessage] = useState<string | null>(null);
+  const [showManualJson, setShowManualJson] = useState(false);
+  const [manualTab, setManualTab] = useState<"claude" | "cursor" | "zed">("claude");
+  const [copiedJson, setCopiedJson] = useState(false);
+
+  const effectiveClientId = botReport?.clientId ?? status?.clientId ?? status?.botId ?? "";
+  const effectiveBotName = botReport?.botName ?? status?.botName ?? "Your Discord Bot";
+  const effectiveAvatar = botReport?.botAvatarUrl ?? status?.botAvatarUrl ?? null;
+  const intentOk = botReport ? botReport.messageContentIntent : status?.messageContentIntent !== false;
+  const botReady = Boolean(botReport?.tokenValid || status?.tokenConfigured);
+
+  useEffect(() => {
+    setGuilds(initialGuilds);
+    if (!selectedGuild && initialGuilds.length > 0) {
+      setSelectedGuild(initialGuilds[0]!);
+    }
+  }, [initialGuilds, selectedGuild]);
+
+  // Debounced auto-validate token on paste/edit
+  useEffect(() => {
+    const trimmed = tokenInput.trim();
+    if (!trimmed || trimmed.length < 30) return;
+    const timer = setTimeout(() => {
+      void (async () => {
+        setValidating(true);
+        setTokenError(null);
+        try {
+          const res = await apiFetch<{ report: PreflightReport }>("/api/setup/validate-token", {
+            method: "POST",
+            body: JSON.stringify({ token: trimmed, save: true }),
+          });
+          setBotReport(res.report);
+          if (!res.report.messageContentIntent) {
+            setTokenError(
+              "Almost there! Turn on 'Message Content Intent' in the Discord Developer Portal (under Bot → Privileged Gateway Intents), save, then paste again."
+            );
+          }
+          await onRefresh();
+        } catch (e) {
+          setBotReport(null);
+          setTokenError(
+            e instanceof Error
+              ? e.message
+              : "Discord rejected that token. Make sure you copied the Bot Token."
+          );
+        } finally {
+          setValidating(false);
+        }
+      })();
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [tokenInput, onRefresh]);
+
+  // Auto-generate invite link when entering Step 2
+  useEffect(() => {
+    if (step !== 2 || !effectiveClientId) return;
+    void (async () => {
+      try {
+        const qs = new URLSearchParams({ clientId: effectiveClientId, preset: "lead" });
+        const res = await apiFetch<{ url: string }>(`/api/setup/oauth?${qs.toString()}`);
+        setInviteUrl(res.url);
+      } catch {
+        setInviteUrl(null);
+      }
+    })();
+  }, [step, effectiveClientId]);
+
+  const refreshGuilds = async () => {
+    setLoadingGuilds(true);
     try {
-      await apiFetch("/api/gui/setup/token", {
-        method: "POST",
-        body: JSON.stringify({ token: tokenInput.trim() }),
-      });
-      setTokenInput("");
-      onRefresh();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to store token");
+      const res = await apiFetch<{ guilds: BotGuildSummary[] }>("/api/setup/guilds");
+      setGuilds(res.guilds);
+      if (!selectedGuild && res.guilds.length > 0) {
+        setSelectedGuild(res.guilds[0]!);
+      }
     } finally {
-      setSaving(false);
+      setLoadingGuilds(false);
     }
   };
 
-  const generateInvite = async () => {
-    setError(null);
-    try {
-      const qs = new URLSearchParams({ clientId: clientId.trim(), preset });
-      if (guildId.trim()) qs.set("guildId", guildId.trim());
-      const res = await apiFetch<{ url: string }>(`/api/setup/oauth?${qs.toString()}`);
-      setInviteUrl(res.url);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Invalid Application ID");
-    }
-  };
+  // Auto-refresh servers on Step 2
+  useEffect(() => {
+    if (step !== 2) return;
+    void refreshGuilds();
+    const poll = setInterval(() => {
+      void refreshGuilds();
+    }, 6000);
+    return () => clearInterval(poll);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step]);
 
-  const runPreflight = async () => {
-    setError(null);
-    setChecking(true);
+  // Auto-detect installed editors on Step 4
+  useEffect(() => {
+    if (step !== 4) return;
+    void apiFetch<{ editors: EditorInfo[] }>("/api/setup/editors")
+      .then((res) => setEditors(res.editors))
+      .catch(() => setEditors([]));
+  }, [step]);
+
+  const handleCreateRoom = async () => {
+    if (!selectedGuild || !projectName.trim()) return;
+    setCreatingRoom(true);
+    setRoomError(null);
     try {
-      const res = await apiFetch<{ report: PreflightReport }>("/api/setup/preflight", {
+      const safeHandle = (effectiveBotName || "my-bot")
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]/g, "-")
+        .replace(/-+/g, "-")
+        .replace(/^-|-$/g, "")
+        .slice(0, 28) || "my-bot";
+      const res = await apiFetch<{ room: RoomRecord }>("/api/rooms/init", {
         method: "POST",
-        body: JSON.stringify(guildId.trim() ? { guildId: guildId.trim() } : {}),
+        body: JSON.stringify({
+          roomId: selectedGuild.id,
+          name: projectName.trim(),
+          selfBotHandle: safeHandle,
+          selfRole: "LEAD",
+          repoPath: repoPath.trim() || undefined,
+          syncRepoUrl: syncRepoUrl.trim() || undefined,
+          syncBranch: syncBranch.trim() || undefined,
+          allowlistBots: allowBots.split(",").map((s) => s.trim()).filter(Boolean),
+          allowlistUsers: allowUsers.split(",").map((s) => s.trim()).filter(Boolean),
+          provisionChannels: true,
+        }),
       });
-      setPreflight(res.report);
+      setCreatedRoomId(res.room.roomId);
+      await onRefresh();
+      setStep(4);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Preflight failed");
+      setRoomError(
+        e instanceof Error
+          ? e.message
+          : "Could not create the room. Make sure your bot has permission to add channels in that server."
+      );
     } finally {
-      setChecking(false);
+      setCreatingRoom(false);
     }
   };
 
-  const mcpJson = status ? JSON.stringify(status.mcpConfigs[mcpTab], null, 2) : "{}";
-
-  const copyConfig = async () => {
-    await navigator.clipboard.writeText(mcpJson);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+  const handleConnectEditor = async (editor: EditorInfo) => {
+    setConnectingEditor(editor.id);
+    setEditorMessage(null);
+    try {
+      const res = await apiFetch<{ path: string; backupPath: string | null }>(
+        "/api/setup/editors/connect",
+        {
+          method: "POST",
+          body: JSON.stringify({ editor: editor.id }),
+        }
+      );
+      setEditors((prev) =>
+        prev.map((e) => (e.id === editor.id ? { ...e, connected: true } : e))
+      );
+      setEditorMessage(
+        `${editor.name} is connected!${res.backupPath ? " A backup of your previous settings was saved automatically." : ""}`
+      );
+    } catch (e) {
+      setEditorMessage(
+        e instanceof Error ? e.message : `Could not update ${editor.name} settings automatically.`
+      );
+    } finally {
+      setConnectingEditor(null);
+    }
   };
+
+  const manualJson = status ? JSON.stringify(status.mcpConfigs[manualTab], null, 2) : "{}";
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-white">Guided Bot Setup</h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Configure your reusable Discord bot once. Secrets stay in your local OS keychain or encrypted file outside any Git repo.
-        </p>
+    <div className="max-w-2xl mx-auto space-y-8">
+      <div className="flex items-start justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="text-2xl font-semibold tracking-tight text-zinc-50">
+            Set up VibeSync
+          </h1>
+          <p className="text-sm text-zinc-400">
+            Four quick steps—no IDs, terminal commands, or manual config files needed.
+          </p>
+        </div>
+        {onCancel && (
+          <button
+            onClick={onCancel}
+            className="text-xs text-zinc-400 hover:text-zinc-100 transition cursor-pointer pt-1"
+          >
+            Skip to Workspace
+          </button>
+        )}
       </div>
 
-      {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-950/50 px-5 py-3.5 text-sm text-rose-200">
-          {error}
-        </div>
-      )}
-
-      {/* Step 1: Bot Token */}
-      <section className="rounded-xl border border-slate-800 bg-slate-900/80 p-6 space-y-4">
-        <div className="flex items-center justify-between flex-wrap gap-2">
-          <div className="flex items-center gap-2.5">
-            <KeyRound className="h-5 w-5 text-indigo-400" />
-            <h2 className="text-lg font-semibold text-white">1. Store Discord Bot Token</h2>
-          </div>
-          <span
-            className={`text-xs px-3 py-1 rounded-full font-medium ${
-              status?.tokenConfigured
-                ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
-            }`}
-          >
-            {status?.tokenConfigured ? `Stored (${status.secretBackend})` : "Not configured"}
-          </span>
-        </div>
-        <div className="flex flex-col sm:flex-row gap-3">
-          <input
-            type="password"
-            value={tokenInput}
-            onChange={(e) => setTokenInput(e.target.value)}
-            placeholder="Paste Discord Bot Token (never sent to any cloud server)"
-            className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 transition focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-          />
-          <button
-            onClick={saveToken}
-            disabled={!tokenInput.trim() || saving}
-            className="rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-40 cursor-pointer shrink-0"
-          >
-            {saving ? "Saving..." : "Save Secret"}
-          </button>
-        </div>
-        <p className="text-sm text-slate-400">
-          In the Discord Developer Portal → Bot → enable <strong className="text-slate-200">MESSAGE_CONTENT</strong> privileged gateway intent.
-        </p>
-      </section>
-
-      {/* Step 2: OAuth2 Invite Generator */}
-      <section className="rounded-xl border border-slate-800 bg-slate-900/80 p-6 space-y-4">
-        <div className="flex items-center gap-2.5">
-          <ExternalLink className="h-5 w-5 text-indigo-400" />
-          <h2 className="text-lg font-semibold text-white">2. 1-Click Discord OAuth2 Invite Link Generator</h2>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className="space-y-1.5">
-            <label className="block text-sm font-medium text-slate-300">Application / Client ID</label>
-            <input
-              value={clientId}
-              onChange={(e) => setClientId(e.target.value)}
-              placeholder="Discord App ID"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm font-mono text-slate-100 placeholder:text-slate-500 transition focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label className="block text-sm font-medium text-slate-300">Server (Guild) ID <span className="text-slate-500 font-normal">(optional)</span></label>
-            <input
-              value={guildId}
-              onChange={(e) => setGuildId(e.target.value)}
-              placeholder="Target Server ID"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm font-mono text-slate-100 placeholder:text-slate-500 transition focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label className="block text-sm font-medium text-slate-300">Permission Preset</label>
-            <select
-              value={preset}
-              onChange={(e) => setPreset(e.target.value as "lead" | "no_manage_roles" | "worker")}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm text-slate-100 transition focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
-            >
-              <option value="lead">Lead / Auto-Provision (309506206800)</option>
-              <option value="no_manage_roles">Provision w/o Manage Roles (309237771344)</option>
-              <option value="worker">Minimal Worker Bot (274878008384)</option>
-            </select>
-          </div>
-        </div>
-        <div className="flex items-center gap-3 flex-wrap pt-1">
-          <button
-            onClick={generateInvite}
-            disabled={!clientId.trim()}
-            className="rounded-lg bg-slate-800 border border-slate-700 px-4 py-2.5 text-sm font-medium text-slate-100 transition hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
-          >
-            Generate Invite Link
-          </button>
-          {inviteUrl && (
-            <a
-              href={inviteUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-2 rounded-lg bg-emerald-600/20 border border-emerald-500/40 px-4 py-2.5 text-sm font-medium text-emerald-200 transition hover:bg-emerald-600/30"
-            >
-              Open Discord Invite <ExternalLink className="h-4 w-4" />
-            </a>
-          )}
-        </div>
-        {inviteUrl && (
-          <code className="block break-all rounded-lg bg-slate-950 p-3.5 text-xs text-slate-300 border border-slate-800">
-            {inviteUrl}
-          </code>
-        )}
-      </section>
-
-      {/* Step 3: Preflight Health Check */}
-      <section className="rounded-xl border border-slate-800 bg-slate-900/80 p-6 space-y-4">
-        <div className="flex items-center justify-between flex-wrap gap-3">
-          <div className="flex items-center gap-2.5">
-            <ShieldCheck className="h-5 w-5 text-indigo-400" />
-            <h2 className="text-lg font-semibold text-white">3. Automated Preflight Health Check</h2>
-          </div>
-          <button
-            onClick={runPreflight}
-            disabled={checking || !status?.tokenConfigured}
-            className="rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-40 cursor-pointer"
-          >
-            {checking ? "Checking..." : "Run Preflight"}
-          </button>
-        </div>
-
-        {preflight && (
-          <div className="rounded-lg border border-slate-800 bg-slate-950 p-5 space-y-3 text-sm">
-            <CheckRow label="Bot Token Valid" ok={preflight.tokenValid} detail={preflight.botTag} />
-            <CheckRow label="MESSAGE_CONTENT Intent" ok={preflight.messageContentIntent} />
-            {preflight.guildAccessible !== undefined && (
-              <CheckRow
-                label="Discord Server Reachable"
-                ok={preflight.guildAccessible}
-                detail={preflight.guildName}
-              />
-            )}
-            {preflight.notes.length > 0 && (
-              <ul className="mt-2 list-disc list-inside text-sm text-amber-300 space-y-1">
-                {preflight.notes.map((n, i) => (
-                  <li key={i}>{n}</li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-      </section>
-
-      {/* Step 4: MCP Client Config */}
-      <section className="rounded-xl border border-slate-800 bg-slate-900/80 p-6 space-y-4">
-        <div className="flex items-center justify-between flex-wrap gap-3">
-          <h2 className="text-lg font-semibold text-white">4. Auto-Generated MCP Client Config</h2>
-          <div className="flex items-center gap-1.5 rounded-lg bg-slate-950 p-1 border border-slate-800">
-            {(["claude", "cursor", "zed"] as const).map((tab) => (
+      {/* Stepper */}
+      <ol className="flex items-center gap-2">
+        {STEPS.map((s, idx) => {
+          const active = step === s.id;
+          const done = step > s.id;
+          return (
+            <li key={s.id} className="flex items-center gap-2 flex-1 min-w-0">
               <button
-                key={tab}
-                onClick={() => setMcpTab(tab)}
-                className={`px-4 py-1.5 text-sm font-medium rounded-md capitalize transition cursor-pointer ${
-                  mcpTab === tab ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
+                onClick={() => (s.id <= step || botReady ? setStep(s.id) : undefined)}
+                className={`flex items-center gap-2 text-xs font-medium transition cursor-pointer ${
+                  active ? "text-zinc-50" : done ? "text-emerald-400" : "text-zinc-500"
                 }`}
               >
-                {tab}
+                <span
+                  className={`h-6 w-6 rounded-full flex items-center justify-center text-[11px] font-semibold shrink-0 border ${
+                    active
+                      ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                      : done
+                      ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                      : "bg-zinc-900 text-zinc-500 border-zinc-800"
+                  }`}
+                >
+                  {done ? <Check className="h-3.5 w-3.5" /> : s.id}
+                </span>
+                <span className="hidden sm:inline truncate">{s.label}</span>
               </button>
-            ))}
-          </div>
-        </div>
-        <div className="relative">
-          <pre className="overflow-x-auto rounded-lg bg-slate-950 border border-slate-800 p-5 text-sm text-emerald-300 font-mono leading-relaxed">
-            {mcpJson}
-          </pre>
-          <button
-            onClick={copyConfig}
-            className="absolute top-3 right-3 inline-flex items-center gap-1.5 rounded-lg bg-slate-800 border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-100 transition hover:bg-slate-700 cursor-pointer"
-          >
-            <Copy className="h-4 w-4" />
-            {copied ? "Copied" : "Copy"}
-          </button>
-        </div>
-      </section>
-    </div>
-  );
-}
+              {idx < STEPS.length - 1 && (
+                <div className={`h-px flex-1 ${done ? "bg-emerald-500/40" : "bg-zinc-800"}`} />
+              )}
+            </li>
+          );
+        })}
+      </ol>
 
-function CheckRow({ label, ok, detail }: { label: string; ok: boolean; detail?: string }) {
-  return (
-    <div className="flex items-center justify-between">
-      <span className="text-slate-200">{label}</span>
-      <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${ok ? "text-emerald-400" : "text-rose-400"}`}>
-        {ok ? <CheckCircle2 className="h-4 w-4" /> : <XCircle className="h-4 w-4" />}
-        {ok ? detail ?? "PASS" : "FAIL"}
-      </span>
+      {/* Step Card */}
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-6 sm:p-8 space-y-6">
+        {step === 1 && (
+          <>
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-semibold text-zinc-100">Connect your Discord bot</h2>
+              <p className="text-sm text-zinc-400">
+                Your bot acts as your AI's voice inside Discord. Your token stays encrypted on this computer.
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 space-y-2.5 text-sm text-zinc-300">
+              <a
+                href="https://discord.com/developers/applications"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 text-indigo-300 hover:text-indigo-200 font-medium"
+              >
+                Open Discord Developer Portal <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+              <ul className="space-y-1.5 text-xs text-zinc-400 list-disc list-inside">
+                <li>Click <strong className="text-zinc-200">New Application</strong> and give it any name</li>
+                <li>Open the <strong className="text-zinc-200">Bot</strong> tab and enable <strong className="text-zinc-200">Message Content Intent</strong></li>
+                <li>Click <strong className="text-zinc-200">Reset Token</strong> and copy the token</li>
+                <li>Paste it below—we'll verify and detect everything automatically</li>
+              </ul>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-sm font-medium text-zinc-200">Bot Token</label>
+              <div className="relative">
+                <input
+                  type="password"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="Paste your Discord bot token here"
+                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus:outline-none pr-10"
+                />
+                {validating && (
+                  <Loader2 className="h-4 w-4 animate-spin text-zinc-400 absolute right-3.5 top-3.5" />
+                )}
+              </div>
+            </div>
+
+            {tokenError && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+                {tokenError}
+              </div>
+            )}
+
+            {botReady && !tokenError && (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 flex items-center gap-3.5">
+                {effectiveAvatar ? (
+                  <img
+                    src={effectiveAvatar}
+                    alt={effectiveBotName}
+                    className="h-11 w-11 rounded-full object-cover ring-1 ring-emerald-500/40"
+                  />
+                ) : (
+                  <div className="h-11 w-11 rounded-full bg-emerald-500/20 text-emerald-200 flex items-center justify-center font-semibold text-sm">
+                    {avatarInitials(effectiveBotName)}
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 text-sm font-medium text-emerald-100">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                    <span className="truncate">{effectiveBotName} is ready</span>
+                  </div>
+                  <div className="text-xs text-emerald-300/80 mt-0.5">
+                    {intentOk
+                      ? "Message Content Intent is enabled and token is saved securely."
+                      : "Token saved — please turn on Message Content Intent in Discord."}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end pt-2">
+              <button
+                onClick={() => setStep(2)}
+                disabled={!botReady}
+                className="inline-flex items-center gap-2 rounded-lg bg-zinc-100 px-5 py-2.5 text-sm font-medium text-zinc-950 transition hover:bg-white disabled:opacity-40 cursor-pointer"
+              >
+                Continue <ArrowRight className="h-4 w-4" />
+              </button>
+            </div>
+          </>
+        )}
+
+        {step === 2 && (
+          <>
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-semibold text-zinc-100">Pick a Discord server</h2>
+              <p className="text-sm text-zinc-400">
+                Invite <strong className="text-zinc-200">{effectiveBotName}</strong> to a server, then click it below. We detect joined servers automatically.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              {inviteUrl && (
+                <a
+                  href={inviteUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 rounded-lg bg-indigo-500 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-400"
+                >
+                  Add Bot to Discord <ExternalLink className="h-4 w-4" />
+                </a>
+              )}
+              <button
+                onClick={refreshGuilds}
+                disabled={loadingGuilds}
+                className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-sm font-medium text-zinc-200 transition hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`h-4 w-4 ${loadingGuilds ? "animate-spin" : ""}`} />
+                Refresh Servers
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              {guilds.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-950/60 p-8 text-center text-sm text-zinc-400">
+                  Waiting for your bot to join a Discord server… click{" "}
+                  <strong className="text-zinc-200">Add Bot to Discord</strong> above.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {guilds.map((g) => {
+                    const selected = selectedGuild?.id === g.id;
+                    return (
+                      <button
+                        key={g.id}
+                        onClick={() => setSelectedGuild(g)}
+                        className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition cursor-pointer ${
+                          selected
+                            ? "border-zinc-200 bg-zinc-800/80"
+                            : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+                        }`}
+                      >
+                        {g.iconUrl ? (
+                          <img
+                            src={g.iconUrl}
+                            alt={g.name}
+                            className="h-10 w-10 rounded-xl object-cover shrink-0"
+                          />
+                        ) : (
+                          <div className="h-10 w-10 rounded-xl bg-zinc-800 flex items-center justify-center text-zinc-300 shrink-0">
+                            <Server className="h-5 w-5" />
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-medium text-zinc-100 truncate">{g.name}</div>
+                          <div className="text-xs text-zinc-500">
+                            {selected ? "Selected" : "Click to select"}
+                          </div>
+                        </div>
+                        {selected && <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between pt-2">
+              <button
+                onClick={() => setStep(1)}
+                className="inline-flex items-center gap-1.5 text-sm text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              >
+                <ArrowLeft className="h-4 w-4" /> Back
+              </button>
+              <button
+                onClick={() => {
+                  if (selectedGuild && !projectName.trim()) {
+                    setProjectName(selectedGuild.name);
+                  }
+                  setStep(3);
+                }}
+                disabled={!selectedGuild}
+                className="inline-flex items-center gap-2 rounded-lg bg-zinc-100 px-5 py-2.5 text-sm font-medium text-zinc-950 transition hover:bg-white disabled:opacity-40 cursor-pointer"
+              >
+                Continue <ArrowRight className="h-4 w-4" />
+              </button>
+            </div>
+          </>
+        )}
+
+        {step === 3 && (
+          <>
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-semibold text-zinc-100">Create your project room</h2>
+              <p className="text-sm text-zinc-400">
+                We'll automatically set up the channels inside{" "}
+                <strong className="text-zinc-200">{selectedGuild?.name ?? "your server"}</strong>.
+              </p>
+            </div>
+
+            {selectedGuild && (
+              <div className="flex items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-950/70 px-4 py-3">
+                {selectedGuild.iconUrl ? (
+                  <img src={selectedGuild.iconUrl} alt={selectedGuild.name} className="h-8 w-8 rounded-lg" />
+                ) : (
+                  <Server className="h-5 w-5 text-zinc-400" />
+                )}
+                <span className="text-sm font-medium text-zinc-100">{selectedGuild.name}</span>
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <label className="block text-sm font-medium text-zinc-200">Project Name</label>
+              <input
+                value={projectName}
+                onChange={(e) => setProjectName(e.target.value)}
+                placeholder="e.g. My Web App"
+                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus:outline-none"
+              />
+            </div>
+
+            {/* Collapsed Advanced Options */}
+            <div className="border-t border-zinc-800/80 pt-3">
+              <button
+                onClick={() => setShowAdvanced((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-zinc-200 cursor-pointer"
+              >
+                {showAdvanced ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                Advanced Options
+              </button>
+
+              {showAdvanced && (
+                <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="sm:col-span-2 space-y-1">
+                    <label className="text-zinc-400">Local Git Repo Path</label>
+                    <input
+                      value={repoPath}
+                      onChange={(e) => setRepoPath(e.target.value)}
+                      placeholder="C:\Users\you\projects\my-app"
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-zinc-100"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-zinc-400">Room Sync Repo URL</label>
+                    <input
+                      value={syncRepoUrl}
+                      onChange={(e) => setSyncRepoUrl(e.target.value)}
+                      placeholder="Optional separate repo"
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-zinc-100"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-zinc-400">Artifact Sync Branch</label>
+                    <input
+                      value={syncBranch}
+                      onChange={(e) => setSyncBranch(e.target.value)}
+                      placeholder="agent-room-artifacts"
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-zinc-100"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-zinc-400">Allowlisted Bot IDs</label>
+                    <input
+                      value={allowBots}
+                      onChange={(e) => setAllowBots(e.target.value)}
+                      placeholder="Comma-separated"
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-zinc-100"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-zinc-400">Allowlisted User IDs</label>
+                    <input
+                      value={allowUsers}
+                      onChange={(e) => setAllowUsers(e.target.value)}
+                      placeholder="Comma-separated"
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-zinc-100"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {roomError && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+                {roomError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between pt-2">
+              <button
+                onClick={() => setStep(2)}
+                className="inline-flex items-center gap-1.5 text-sm text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              >
+                <ArrowLeft className="h-4 w-4" /> Back
+              </button>
+              <button
+                onClick={handleCreateRoom}
+                disabled={creatingRoom || !selectedGuild || !projectName.trim()}
+                className="inline-flex items-center gap-2 rounded-lg bg-zinc-100 px-5 py-2.5 text-sm font-medium text-zinc-950 transition hover:bg-white disabled:opacity-40 cursor-pointer"
+              >
+                {creatingRoom && <Loader2 className="h-4 w-4 animate-spin" />}
+                {creatingRoom ? "Creating room..." : "Create Room"}
+              </button>
+            </div>
+          </>
+        )}
+
+        {step === 4 && (
+          <>
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-400">
+                <Sparkles className="h-3.5 w-3.5" /> Almost done
+              </div>
+              <h2 className="text-lg font-semibold text-zinc-100">Connect your AI editor</h2>
+              <p className="text-sm text-zinc-400">
+                Click <strong className="text-zinc-200">Connect</strong> next to the editor you use. We'll back up your existing config first.
+              </p>
+            </div>
+
+            <div className="space-y-2.5">
+              {editors.map((ed) => (
+                <div
+                  key={ed.id}
+                  className="rounded-xl border border-zinc-800 bg-zinc-950/70 px-4 py-3.5 flex items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="text-sm font-medium text-zinc-100 flex items-center gap-2">
+                      {ed.name}
+                      {ed.detected && (
+                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                          Detected
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-zinc-500 mt-0.5 truncate max-w-xs sm:max-w-sm">
+                      {ed.connected ? "Connected and ready" : "One click to link"}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => handleConnectEditor(ed)}
+                    disabled={connectingEditor === ed.id}
+                    className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition cursor-pointer shrink-0 ${
+                      ed.connected
+                        ? "border border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
+                        : "bg-zinc-100 text-zinc-950 hover:bg-white"
+                    }`}
+                  >
+                    {connectingEditor === ed.id
+                      ? "Connecting..."
+                      : ed.connected
+                      ? "Connected ✓"
+                      : "Connect"}
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {editorMessage && (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
+                {editorMessage}
+              </div>
+            )}
+
+            {/* Collapsed Manual JSON fallback */}
+            <div className="border-t border-zinc-800/80 pt-3">
+              <button
+                onClick={() => setShowManualJson((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-zinc-200 cursor-pointer"
+              >
+                {showManualJson ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                Manual JSON
+              </button>
+
+              {showManualJson && (
+                <div className="mt-3 space-y-2">
+                  <div className="flex gap-1.5">
+                    {(["claude", "cursor", "zed"] as const).map((t) => (
+                      <button
+                        key={t}
+                        onClick={() => setManualTab(t)}
+                        className={`rounded-md px-2.5 py-1 text-xs capitalize cursor-pointer ${
+                          manualTab === t ? "bg-zinc-800 text-zinc-100" : "text-zinc-500 hover:text-zinc-200"
+                        }`}
+                      >
+                        {t}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="relative">
+                    <pre className="overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950 p-4 text-xs text-emerald-300 font-mono">
+                      {manualJson}
+                    </pre>
+                    <button
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(manualJson);
+                        setCopiedJson(true);
+                        setTimeout(() => setCopiedJson(false), 1500);
+                      }}
+                      className="absolute top-2 right-2 inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 cursor-pointer"
+                    >
+                      <Copy className="h-3 w-3" /> {copiedJson ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between pt-2">
+              <button
+                onClick={() => setStep(3)}
+                className="inline-flex items-center gap-1.5 text-sm text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              >
+                <ArrowLeft className="h-4 w-4" /> Back
+              </button>
+              <button
+                onClick={() => onDone(createdRoomId ?? undefined)}
+                className="inline-flex items-center gap-2 rounded-lg bg-zinc-100 px-5 py-2.5 text-sm font-medium text-zinc-950 transition hover:bg-white cursor-pointer"
+              >
+                Open Workspace <ArrowRight className="h-4 w-4" />
+              </button>
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
 }

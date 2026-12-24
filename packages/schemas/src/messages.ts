@@ -4,6 +4,8 @@ import { RoleIdSchema } from "./envelope.js";
 export const TaskIdSchema = z.string().regex(/^T-\d{2,4}$/);
 export const ReqIdSchema = z.string().regex(/^DR-\d{2,4}$/);
 export const BugIdSchema = z.string().regex(/^B-\d{2,4}$/);
+export const ArtifactIdSchema = z.string().regex(/^ART-\d{2,4}$/);
+export const ArtifactTopicSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{1,47}$/);
 export const ContractIdSchema = z.string().regex(/^[a-z0-9-]{2,32}$/);
 export const BotHandleSchema = z.string().regex(/^[a-z0-9._-]{2,32}$/);
 export const GitShaSchema = z.string().regex(/^[0-9a-f]{7,40}$/);
@@ -208,6 +210,20 @@ export const AckPayloadSchema = z.object({
   ref: z.string().max(32),
 });
 
+// 8. ARTIFACT_PUSH — #contracts-and-schemas / #task-board (Room Sync Repo pointer)
+export const ArtifactPushPayloadSchema = z.object({
+  ...BaseWire,
+  op: z.literal("ARTIFACT_PUSH"),
+  id: ArtifactIdSchema,
+  topic: ArtifactTopicSchema,
+  repo: z.string().url().max(200),
+  branch: z.string().min(1).max(80).default("agent-room-artifacts"),
+  path: PosixGlobSchema,
+  sha: GitShaSchema,
+  files: z.array(PosixGlobSchema).min(1).max(200),
+  sum: z.string().max(140).optional(),
+});
+
 export const WireMessageSchema = z.discriminatedUnion("op", [
   RoleBidPayloadSchema,
   TaskAssignPayloadSchema,
@@ -220,6 +236,7 @@ export const WireMessageSchema = z.discriminatedUnion("op", [
   DepDecisionPayloadSchema,
   LockControlPayloadSchema,
   GateEventPayloadSchema,
+  ArtifactPushPayloadSchema,
   AckPayloadSchema,
 ]);
 
@@ -235,4 +252,5 @@ export type ManifestPayload = z.infer<typeof ManifestPayloadSchema>;
 export type DepDecisionPayload = z.infer<typeof DepDecisionPayloadSchema>;
 export type LockControlPayload = z.infer<typeof LockControlPayloadSchema>;
 export type GateEventPayload = z.infer<typeof GateEventPayloadSchema>;
+export type ArtifactPushPayload = z.infer<typeof ArtifactPushPayloadSchema>;
 export type AckPayload = z.infer<typeof AckPayloadSchema>;

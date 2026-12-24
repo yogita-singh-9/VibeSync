@@ -1,0 +1,49 @@
+appId: com.vibesync.agentroom
+productName: VibeSync
+electronVersion: "45.8.2"
+npmRebuild: false
+copyright: Copyright © 2026 VibeSync
+
+directories:
+  output: release
+  buildResources: resources
+
+files:
+  - dist/**/*
+  - package.json
+  - "!**/*.map"
+
+extraResources:
+  - from: resources/gui
+    to: gui
+  - from: resources/mcp
+    to: mcp
+  - from: resources/icon.png
+    to: icon.png
+
+asarUnpack:
+  - "**/*.node"
+  - "**/node_modules/better-sqlite3/**"
+  - "**/node_modules/@napi-rs/**"
+
+win:
+  icon: resources/icon.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: VibeSync
+  artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
+
+portable:
+  artifactName: "${productName}-Portable-${version}-${arch}.${ext}"

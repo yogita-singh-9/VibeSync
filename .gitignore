@@ -10,3 +10,5 @@ daemon.json
 *.db
 *.db-wal
 *.db-shm
+packages/desktop/release/
+packages/desktop/resources/

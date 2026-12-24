@@ -35,6 +35,7 @@ export interface RoomTransport {
     note: { title: string; markdown: string; refIds: string[]; concepts: string[] }
   ): Promise<SendResult>;
   provision(guildId: string, keys?: ChannelKey[]): Promise<{ channels: Record<ChannelKey, string>; created: ChannelKey[] }>;
+  backfillRoom(room: RoomRecord): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -114,6 +115,10 @@ export class LocalMockTransport implements RoomTransport {
     return { channels, created: keys };
   }
 
+  async backfillRoom(_room: RoomRecord): Promise<number> {
+    return 0;
+  }
+
   async close(): Promise<void> {
     this.connected = false;
   }
@@ -161,8 +166,17 @@ export class DiscordRoomTransport implements RoomTransport {
         const chKey = this.findChannelKey(room, msg.channelId);
         if (!chKey || (chKey !== "manifest" && chKey !== "contracts")) return;
 
-        // Record human HITL approval gate event
+        // Record human HITL approval gate event locally and broadcast to peers
         const now = Math.floor(Date.now() / 1000);
+        const gatePayload: WireMessage = {
+          v: 1,
+          op: "GATE_EVENT",
+          gate_id: msg.id.slice(-12),
+          target: chKey === "manifest" ? "MANIFEST" : "CONTRACT",
+          st: "APPROVED",
+          by_user: user.id,
+          ts: now,
+        };
         this.db.recordMessage({
           roomId: room.roomId,
           msgId: `hitl-${msg.id}-${user.id}`,
@@ -173,19 +187,16 @@ export class DiscordRoomTransport implements RoomTransport {
           threadKey: msg.id,
           ts: now,
           suppressed: false,
-          payloadJson: JSON.stringify({
-            v: 1,
-            op: "GATE_EVENT",
-            gate_id: msg.id.slice(-12),
-            target: chKey === "manifest" ? "MANIFEST" : "CONTRACT",
-            st: "APPROVED",
-            by_user: user.id,
-            ts: now,
-          }),
+          payloadJson: JSON.stringify(gatePayload),
           pinned: false,
         });
         if (chKey === "manifest") {
           this.db.setPhase(room.roomId, "LOCKED");
+        }
+        try {
+          await this.sendWire(room, chKey, gatePayload);
+        } catch {
+          // Non-fatal if reaction broadcast fails
         }
       } catch {
         // Ignore transient reaction fetch failures
@@ -213,12 +224,12 @@ export class DiscordRoomTransport implements RoomTransport {
     return null;
   }
 
-  private async handleInbound(msg: Message): Promise<void> {
-    if (!msg.guildId) return;
+  private async handleInbound(msg: Message, allowSelf = false): Promise<boolean> {
+    if (!msg.guildId) return false;
     const room = this.db.getRoom(msg.guildId);
-    if (!room) return;
+    if (!room) return false;
     const channelKey = this.findChannelKey(room, msg.channelId);
-    if (!channelKey || channelKey === "teacher") return;
+    if (!channelKey || channelKey === "teacher") return false;
 
     const parsed = parseRawWireContent(msg.content);
     let rawValue: unknown;
@@ -226,12 +237,12 @@ export class DiscordRoomTransport implements RoomTransport {
       rawValue = parsed.value;
     } else if (parsed.kind === "pointer") {
       const att = msg.attachments.find((a) => a.name === parsed.pointer.att);
-      if (!att) return;
+      if (!att) return false;
       const dl = await downloadAndVerifyJsonAttachment(att.url, parsed.pointer.sha256);
-      if (!dl.ok) return;
+      if (!dl.ok) return false;
       rawValue = dl.value;
     } else {
-      return;
+      return false;
     }
 
     const decision = evaluateInboundMessage({
@@ -239,15 +250,16 @@ export class DiscordRoomTransport implements RoomTransport {
       authorId: msg.author.id,
       authorIsBot: msg.author.bot,
       rawValue,
+      allowSelf,
     });
-    if (!decision.accept) return;
+    if (!decision.accept) return false;
 
     const payload = decision.parsed;
     const ts = payload.ts ?? Math.floor(msg.createdTimestamp / 1000);
     const authorHandle = payload.from ?? msg.author.username.toLowerCase().replace(/[^a-z0-9._-]/g, "-").slice(0, 32);
     const threadKey = "id" in payload && typeof payload.id === "string" ? payload.id : payload.corr ?? null;
 
-    this.db.recordMessage({
+    const inserted = this.db.recordMessage({
       roomId: room.roomId,
       msgId: msg.id,
       channelKey,
@@ -260,6 +272,10 @@ export class DiscordRoomTransport implements RoomTransport {
       payloadJson: JSON.stringify({ ...payload, ts, from: authorHandle }),
       pinned: msg.pinned,
     });
+    if (payload.op === "GATE_EVENT" && payload.st === "APPROVED" && payload.target === "MANIFEST") {
+      this.db.setPhase(room.roomId, "LOCKED");
+    }
+    return inserted;
   }
 
   private async resolveChannel(room: RoomRecord, channelKey: ChannelKey): Promise<TextChannel> {
@@ -317,6 +333,37 @@ export class DiscordRoomTransport implements RoomTransport {
   async provision(guildId: string, keys?: ChannelKey[]) {
     const guild = await this.client.guilds.fetch(guildId);
     return provisionRoomChannels(guild, keys);
+  }
+
+  /**
+   * Late-joiner / restart backfill: fetches pinned snapshots and recent history
+   * across machine channels so bootstrap_room recovers prior room state from Discord.
+   */
+  async backfillRoom(room: RoomRecord): Promise<number> {
+    let imported = 0;
+    const keys: ChannelKey[] = ["manifest", "roleNeg", "contracts", "tasks", "qa"];
+    for (const key of keys) {
+      if (!room.channels[key]) continue;
+      try {
+        const ch = await this.resolveChannel(room, key);
+        const [pins, recent] = await Promise.all([
+          ch.messages.fetchPinned().catch(() => null),
+          ch.messages.fetch({ limit: 50 }).catch(() => null),
+        ]);
+        const seen = new Map<string, Message>();
+        if (pins) for (const [id, m] of pins) seen.set(id, m);
+        if (recent) for (const [id, m] of recent) seen.set(id, m);
+        const ordered = [...seen.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+        for (const msg of ordered) {
+          if (await this.handleInbound(msg, true)) {
+            imported += 1;
+          }
+        }
+      } catch {
+        // Non-fatal: continue backfilling remaining channels
+      }
+    }
+    return imported;
   }
 
   async close(): Promise<void> {

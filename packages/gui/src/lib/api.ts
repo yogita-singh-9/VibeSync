@@ -3,6 +3,8 @@ export interface RoomRecord {
   name: string;
   repoUrl: string | null;
   repoPath: string | null;
+  syncRepoUrl?: string | null;
+  syncBranch?: string | null;
   paused: boolean;
   phase: string;
   leadBotId: string | null;
@@ -106,18 +108,40 @@ export interface SetupStatus {
   discordConnected: boolean;
   mockMode?: boolean;
   botId: string | null;
+  clientId?: string | null;
+  botName?: string | null;
+  botAvatarUrl?: string | null;
+  messageContentIntent?: boolean | null;
   mcpConfigs: {
     claude: unknown;
     cursor: unknown;
     zed: unknown;
+    antigravity?: unknown;
   };
+}
+
+export interface BotGuildSummary {
+  id: string;
+  name: string;
+  iconUrl: string | null;
+}
+
+export interface EditorInfo {
+  id: "claude" | "cursor" | "zed" | "antigravity";
+  name: string;
+  configPath: string;
+  detected: boolean;
+  connected: boolean;
 }
 
 export interface PreflightReport {
   ok: boolean;
   tokenValid: boolean;
   botId?: string;
+  clientId?: string;
+  botName?: string;
   botTag?: string;
+  botAvatarUrl?: string;
   messageContentIntent: boolean;
   guildAccessible?: boolean;
   guildName?: string;

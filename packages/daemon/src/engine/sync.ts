@@ -1,5 +1,6 @@
 import {
   getSubscriptionsForRole,
+  type ArtifactPushPayload,
   type BugReportPayload,
   type ChannelKey,
   type ContractUpdatePayload,
@@ -17,7 +18,8 @@ export function buildBootstrapSnapshot(
   room: RoomRecord,
   includeOpenBugs: boolean
 ) {
-  const subs = getSubscriptionsForRole(room.selfRole);
+  const customTpl = room.selfRole.startsWith("CUSTOM:") ? db.getRoleTemplate(room.selfRole) : null;
+  const subs = customTpl?.subscriptions?.length ? customTpl.subscriptions : getSubscriptionsForRole(room.selfRole);
 
   // Latest manifest
   const manifestRows = db.getMessagesByOp(room.roomId, "MANIFEST_UPDATE");
@@ -92,6 +94,24 @@ export function buildBootstrapSnapshot(
       .map(({ id, t, sev, sum }) => ({ id, t, sev, sum }));
   }
 
+  // Latest shared artifact pointers (Room Sync Repo / orphan branch)
+  const artifactMap = new Map<
+    string,
+    { id: string; topic: string; repo: string; branch: string; path: string; sha: string; sum?: string }
+  >();
+  for (const row of db.getMessagesByOp(room.roomId, "ARTIFACT_PUSH")) {
+    const a = JSON.parse(row.payloadJson) as ArtifactPushPayload;
+    artifactMap.set(a.id, {
+      id: a.id,
+      topic: a.topic,
+      repo: a.repo,
+      branch: a.branch,
+      path: a.path,
+      sha: a.sha,
+      ...(a.sum ? { sum: a.sum } : {}),
+    });
+  }
+
   return {
     ok: true as const,
     phase: room.phase,
@@ -105,6 +125,7 @@ export function buildBootstrapSnapshot(
     contracts: [...contractMap.values()],
     tasks: [...taskMap.values()],
     ...(bugs !== undefined ? { bugs } : {}),
+    ...(artifactMap.size > 0 ? { artifacts: [...artifactMap.values()] } : {}),
     cursor: db.getCursors(room.roomId),
   };
 }
@@ -120,9 +141,9 @@ export function fetchUnreadDeltas(params: {
   peek: boolean;
 }) {
   const { db, room, limit, peek } = params;
-  const targetChannels = params.channels?.length
-    ? params.channels
-    : getSubscriptionsForRole(room.selfRole);
+  const customTpl = room.selfRole.startsWith("CUSTOM:") ? db.getRoleTemplate(room.selfRole) : null;
+  const roleSubs = customTpl?.subscriptions?.length ? customTpl.subscriptions : getSubscriptionsForRole(room.selfRole);
+  const targetChannels = params.channels?.length ? params.channels : roleSubs;
 
   const res = db.getUnreadMessages(room.roomId, targetChannels, limit);
 

@@ -12,6 +12,8 @@ export interface RoomRow {
   name: string;
   repo_url: string | null;
   repo_path: string | null;
+  sync_repo_url?: string | null;
+  sync_branch?: string | null;
   paused: number;
   phase: RoomPhase;
   lead_bot_id: string | null;
@@ -29,6 +31,8 @@ export interface RoomRecord {
   name: string;
   repoUrl: string | null;
   repoPath: string | null;
+  syncRepoUrl: string | null;
+  syncBranch: string | null;
   paused: boolean;
   phase: RoomPhase;
   leadBotId: string | null;
@@ -183,6 +187,8 @@ function rowToRoom(row: RoomRow): RoomRecord {
     name: row.name,
     repoUrl: row.repo_url,
     repoPath: row.repo_path,
+    syncRepoUrl: row.sync_repo_url ?? null,
+    syncBranch: row.sync_branch ?? null,
     paused: row.paused === 1,
     phase: row.phase,
     leadBotId: row.lead_bot_id,
@@ -214,6 +220,17 @@ export class DaemonDatabase {
     } catch {
       // Column already exists
     }
+    // Safe additive migrations for Room Sync Repo columns
+    try {
+      this.db.exec("ALTER TABLE rooms ADD COLUMN sync_repo_url TEXT");
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec("ALTER TABLE rooms ADD COLUMN sync_branch TEXT");
+    } catch {
+      // Column already exists
+    }
   }
 
   close(): void {
@@ -225,6 +242,8 @@ export class DaemonDatabase {
     name: string;
     repoUrl?: string | null;
     repoPath?: string | null;
+    syncRepoUrl?: string | null;
+    syncBranch?: string | null;
     phase?: RoomPhase;
     paused?: boolean;
     leadBotId?: string | null;
@@ -242,6 +261,8 @@ export class DaemonDatabase {
       name: input.name,
       repoUrl: input.repoUrl ?? existing?.repoUrl ?? null,
       repoPath: input.repoPath ?? existing?.repoPath ?? null,
+      syncRepoUrl: input.syncRepoUrl !== undefined ? input.syncRepoUrl : existing?.syncRepoUrl ?? null,
+      syncBranch: input.syncBranch !== undefined ? input.syncBranch : existing?.syncBranch ?? null,
       paused: input.paused ?? existing?.paused ?? false,
       phase: input.phase ?? existing?.phase ?? "SETUP",
       leadBotId: input.leadBotId ?? existing?.leadBotId ?? null,
@@ -257,14 +278,16 @@ export class DaemonDatabase {
     this.db
       .prepare(
         `INSERT INTO rooms (
-          room_id, name, repo_url, repo_path, paused, phase, lead_bot_id,
+          room_id, name, repo_url, repo_path, sync_repo_url, sync_branch, paused, phase, lead_bot_id,
           self_bot_id, self_bot_handle, self_role, channels_json,
           allowlist_bots_json, allowlist_users_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(room_id) DO UPDATE SET
           name = excluded.name,
           repo_url = excluded.repo_url,
           repo_path = excluded.repo_path,
+          sync_repo_url = excluded.sync_repo_url,
+          sync_branch = excluded.sync_branch,
           paused = excluded.paused,
           phase = excluded.phase,
           lead_bot_id = excluded.lead_bot_id,
@@ -281,6 +304,8 @@ export class DaemonDatabase {
         merged.name,
         merged.repoUrl,
         merged.repoPath,
+        merged.syncRepoUrl,
+        merged.syncBranch,
         merged.paused ? 1 : 0,
         merged.phase,
         merged.leadBotId,
@@ -653,6 +678,51 @@ export class DaemonDatabase {
   deleteRoleTemplate(id: string): boolean {
     const info = this.db.prepare("DELETE FROM role_templates WHERE id = ?").run(id);
     return info.changes > 0;
+  }
+
+  getRoleTemplate(id: string): RoleTemplateRecord | null {
+    const r = this.db
+      .prepare("SELECT * FROM role_templates WHERE id = ?")
+      .get(id) as
+      | {
+          id: string;
+          label: string;
+          subscriptions_json: string;
+          allowed_tools_json?: string;
+          prompt_template: string;
+          updated_at: number;
+        }
+      | undefined;
+    if (!r) return null;
+    return {
+      id: r.id,
+      label: r.label,
+      subscriptions: JSON.parse(r.subscriptions_json) as ChannelKey[],
+      allowedTools: JSON.parse(r.allowed_tools_json ?? "[]") as string[],
+      promptTemplate: r.prompt_template,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  getExpiredLocks(nowSec: number = Math.floor(Date.now() / 1000)): LockRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM locks WHERE expires_at <= ?")
+      .all(nowSec) as Array<{
+      room_id: string;
+      path_glob: string;
+      task_id: string;
+      owner_bot_handle: string;
+      acquired_at: number;
+      expires_at: number;
+    }>;
+    return rows.map((r) => ({
+      roomId: r.room_id,
+      pathGlob: r.path_glob,
+      taskId: r.task_id,
+      ownerBotHandle: r.owner_bot_handle,
+      acquiredAt: r.acquired_at,
+      expiresAt: r.expires_at,
+    }));
   }
 
   getRoleBids(roomId: string): BidEntry[] {

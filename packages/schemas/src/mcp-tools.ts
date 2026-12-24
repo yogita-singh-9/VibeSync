@@ -1,10 +1,13 @@
 import { z } from "zod";
 import { ChannelKeySchema, RoleIdSchema } from "./envelope.js";
 import {
+  ArtifactIdSchema,
+  ArtifactTopicSchema,
   BugReportPayloadSchema,
   CapabilityProfileSchema,
   ContractUpdatePayloadSchema,
   DepRequestPayloadSchema,
+  GitShaSchema,
   GuildIdSchema,
   ManifestPayloadSchema,
   PosixGlobSchema,
@@ -99,6 +102,19 @@ export const BootstrapRoomOutputSchema = z.object({
         t: TaskIdSchema,
         sev: z.string(),
         sum: z.string(),
+      })
+    )
+    .optional(),
+  artifacts: z
+    .array(
+      z.object({
+        id: ArtifactIdSchema,
+        topic: z.string(),
+        repo: z.string(),
+        branch: z.string(),
+        path: z.string(),
+        sha: z.string(),
+        sum: z.string().optional(),
       })
     )
     .optional(),
@@ -214,6 +230,27 @@ export const PostTeacherNoteInputSchema = z.object({
   concepts: z.array(z.string().max(32)).max(5).default([]),
 });
 
+// 14. push_artifact (Room Sync Repo / agent-room-artifacts orphan branch)
+export const PushArtifactInputSchema = z.object({
+  room: GuildIdSchema,
+  id: ArtifactIdSchema.optional(),
+  topic: ArtifactTopicSchema,
+  source_paths: z.array(PosixGlobSchema).min(1).max(50),
+  summary: z.string().max(140).optional(),
+  channel: z.enum(["contracts", "tasks"]).default("tasks"),
+});
+
+// 15. pull_artifact (Fetch multi-file bundle from Room Sync Repo pointer)
+export const PullArtifactInputSchema = z.object({
+  room: GuildIdSchema,
+  artifact_id: ArtifactIdSchema.optional(),
+  repo: z.string().url().max(200).optional(),
+  branch: z.string().min(1).max(80).optional(),
+  path: PosixGlobSchema.optional(),
+  sha: GitShaSchema.optional(),
+  dest_dir: PosixGlobSchema.optional(),
+});
+
 export const DISCORD_PERMISSIONS = {
   FULL_AUTO_PROVISION: "309506206800",
   NO_MANAGE_ROLES: "309237771344",
@@ -234,5 +271,7 @@ export const MCP_TOOL_NAMES = [
   "report_bug",
   "heartbeat_lock",
   "post_teacher_note",
+  "push_artifact",
+  "pull_artifact",
 ] as const;
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number];

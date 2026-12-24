@@ -6,6 +6,8 @@ import {
   HeartbeatLockInputSchema,
   PostTeacherNoteInputSchema,
   PublishContractInputSchema,
+  PullArtifactInputSchema,
+  PushArtifactInputSchema,
   ReportBugInputSchema,
   RequestDependencyInputSchema,
   ResolveDepRequestInputSchema,
@@ -122,5 +124,17 @@ export function registerAgentRoomTools(server: McpServer): void {
     "post_teacher_note",
     "Post a concise, jargon-free human-facing explanation to #teacher-corner (auto-offloads long notes to .md attachment).",
     PostTeacherNoteInputSchema
+  );
+  register(
+    server,
+    "push_artifact",
+    "Push multi-file bundles/fixtures to the Room Sync Repo (or isolated agent-room-artifacts orphan branch) under artifacts/<agent>/<topic>/ and broadcast a compact ARTIFACT_PUSH pointer.",
+    PushArtifactInputSchema
+  );
+  register(
+    server,
+    "pull_artifact",
+    "Pull a specific artifact folder/SHA referenced by an ARTIFACT_PUSH pointer from the Room Sync Repo into the local workspace.",
+    PullArtifactInputSchema
   );
 }
