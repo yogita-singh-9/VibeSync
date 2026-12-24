@@ -210,3 +210,40 @@ test("Phase 7: _updates auto-piggyback, wait_for_updates long-poll wakeup, and 1
   db.close();
   fs.rmSync(tmpRepo, { recursive: true, force: true });
 });
+
+test("Phase 7: /api/gui/ws upgrades cleanly with bearer query token and sends DISCORD_STATUS", async () => {
+  const db = new DaemonDatabase(":memory:");
+  const transport = new LocalMockTransport(db, BOT_A);
+  const token = "9".repeat(64);
+  const app = buildDaemonServer({ db, transport, authToken: token });
+  const addr = await app.listen({ host: "127.0.0.1", port: 0 });
+  const wsUrl = `${addr.replace("http", "ws")}/api/gui/ws?token=${token}`;
+
+  const received: Array<{ type: string; discordConnected?: boolean }> = [];
+  await new Promise<void>((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const timer = setTimeout(() => {
+      ws.close();
+      reject(new Error("Timed out waiting for WebSocket messages"));
+    }, 3000);
+    ws.onmessage = (evt) => {
+      received.push(JSON.parse(String(evt.data)) as { type: string; discordConnected?: boolean });
+      if (received.length >= 2) {
+        clearTimeout(timer);
+        ws.close();
+        resolve();
+      }
+    };
+    ws.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error("WebSocket error during upgrade"));
+    };
+  });
+
+  assert.equal(received[0]?.type, "CONNECTED");
+  assert.equal(received[1]?.type, "DISCORD_STATUS");
+  assert.equal(received[1]?.discordConnected, true);
+
+  await app.close();
+  db.close();
+});

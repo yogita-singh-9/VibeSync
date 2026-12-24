@@ -213,10 +213,20 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
     guiServed: Boolean(guiDist && fs.existsSync(path.join(guiDist, "index.html"))),
   }));
 
-  // --- Live WebSocket for GUI ---
-  app.get("/api/gui/ws", { websocket: true }, (socket) => {
-    hub.add(socket);
-    socket.send(JSON.stringify({ type: "CONNECTED", ts: nowSec() }));
+  // --- Live WebSocket for GUI & MCP resource stream ---
+  // Registered inside an async plugin scope so @fastify/websocket's onRoute hook is guaranteed active in Fastify 5.
+  void app.register(async (scoped) => {
+    scoped.get("/api/gui/ws", { websocket: true }, (socket) => {
+      hub.add(socket);
+      socket.send(JSON.stringify({ type: "CONNECTED", ts: nowSec() }));
+      socket.send(
+        JSON.stringify({
+          type: "DISCORD_STATUS",
+          discordConnected: transport.connected,
+          ts: nowSec(),
+        })
+      );
+    });
   });
 
   // --- Room Management ---
