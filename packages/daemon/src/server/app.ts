@@ -321,6 +321,15 @@ export function buildDaemonServer(opts: CreateServerOptions): FastifyInstance {
       allowlistBots: d.allowlistBots ?? existing.allowlistBots,
       allowlistUsers: d.allowlistUsers ?? existing.allowlistUsers,
     });
+    if (d.repoPath) {
+      syncAgentRuleFiles({
+        roomId: room.roomId,
+        roomName: room.name,
+        selfBotHandle: room.selfBotHandle,
+        selfRole: room.selfRole,
+        repoPath: room.repoPath,
+      });
+    }
     if (d.leadBotId !== undefined && d.leadBotId !== existing.leadBotId) {
       try {
         await publishWire(roomId, "tasks", {
